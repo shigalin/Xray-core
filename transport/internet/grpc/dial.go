@@ -122,6 +122,13 @@ func getGrpcClient(ctx context.Context, dest net.Destination, streamSettings *in
 			gctx = c.ContextWithID(gctx, c.IDFromContext(ctx))
 			gctx = session.ContextWithOutbounds(gctx, session.OutboundsFromContext(ctx))
 			gctx = session.ContextWithTimeoutOnly(gctx, true)
+			// grpc dials in a context of its own; keep the instance whose outbound dials
+			if om := internet.OutboundManagerFromContext(ctx); om != nil {
+				gctx = internet.ContextWithOutboundManager(gctx, om)
+			}
+			if dc := internet.DNSClientFromContext(ctx); dc != nil {
+				gctx = internet.ContextWithDNSClient(gctx, dc)
+			}
 
 			var c net.Conn
 			if streamSettings.FinalMask != nil {

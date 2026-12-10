@@ -79,23 +79,59 @@ func DestIpAddress() net.IP {
 	return effectiveSystemDialer.DestIpAddress()
 }
 
+// dnsClient and obm are those of the instance created last. A dial whose context carries the DNS client
+// or the outbound manager of its own instance uses that instead, so that instances running in one process
+// do not use each other's.
 var (
 	dnsClient dns.Client
 	obm       outbound.Manager
 )
 
-func LookupForIP(domain string, strategy DomainStrategy, localAddr net.Address) ([]net.IP, error) {
-	if dnsClient == nil {
+type outboundManagerKey struct{}
+
+// ContextWithOutboundManager returns a context in which DialSystem looks a dialerProxy up in om, the
+// outbound manager of the instance that dials.
+func ContextWithOutboundManager(ctx context.Context, om outbound.Manager) context.Context {
+	return context.WithValue(ctx, outboundManagerKey{}, om)
+}
+
+// OutboundManagerFromContext returns the outbound manager set by ContextWithOutboundManager, or nil.
+func OutboundManagerFromContext(ctx context.Context) outbound.Manager {
+	om, _ := ctx.Value(outboundManagerKey{}).(outbound.Manager)
+	return om
+}
+
+type dnsClientKey struct{}
+
+// ContextWithDNSClient returns a context in which LookupForIP resolves domains with dc, the DNS client of
+// the instance that dials.
+func ContextWithDNSClient(ctx context.Context, dc dns.Client) context.Context {
+	return context.WithValue(ctx, dnsClientKey{}, dc)
+}
+
+// DNSClientFromContext returns the DNS client set by ContextWithDNSClient, or nil.
+func DNSClientFromContext(ctx context.Context) dns.Client {
+	dc, _ := ctx.Value(dnsClientKey{}).(dns.Client)
+	return dc
+}
+
+// LookupForIP resolves domain with the DNS client of ctx, or else with the one set by InitSystemDialer.
+func LookupForIP(ctx context.Context, domain string, strategy DomainStrategy, localAddr net.Address) ([]net.IP, error) {
+	dc := DNSClientFromContext(ctx)
+	if dc == nil {
+		dc = dnsClient
+	}
+	if dc == nil {
 		return nil, errors.New("DNS client not initialized")
 	}
 
-	ips, _, err := dnsClient.LookupIP(domain, dns.IPOption{
+	ips, _, err := dc.LookupIP(domain, dns.IPOption{
 		IPv4Enable: (localAddr == nil && strategy.PreferIP4()) || (localAddr != nil && localAddr.Family().IsIPv4() && (strategy.PreferIP4() || strategy.FallbackIP4())),
 		IPv6Enable: (localAddr == nil && strategy.PreferIP6()) || (localAddr != nil && localAddr.Family().IsIPv6() && (strategy.PreferIP6() || strategy.FallbackIP6())),
 	})
 	{ // Resolve fallback
 		if (len(ips) == 0 || err != nil) && strategy.HasFallback() && localAddr == nil {
-			ips, _, err = dnsClient.LookupIP(domain, dns.IPOption{
+			ips, _, err = dc.LookupIP(domain, dns.IPOption{
 				IPv4Enable: strategy.FallbackIP4(),
 				IPv6Enable: strategy.FallbackIP6(),
 			})
@@ -253,7 +289,7 @@ func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 		if outboundName == "freedom" && dest.Network == net.Network_UDP && origTargetAddr != nil && src == nil {
 			finalStrategy = finalStrategy.GetDynamicStrategy(origTargetAddr.Family())
 		}
-		ips, err := LookupForIP(dest.Address.Domain(), finalStrategy, src)
+		ips, err := LookupForIP(ctx, dest.Address.Domain(), finalStrategy, src)
 		if err != nil {
 			if sockopt.DomainStrategy.ForceIP() {
 				errors.LogErrorInner(ctx, err, "failed to resolve ip for: ", dest.Address.Domain())
@@ -269,10 +305,14 @@ func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 	}
 
 	if len(sockopt.DialerProxy) > 0 {
-		if obm == nil {
+		om := OutboundManagerFromContext(ctx)
+		if om == nil {
+			om = obm
+		}
+		if om == nil {
 			return nil, errors.New("there is no outbound manager for dialerProxy")
 		}
-		h := obm.GetHandler(sockopt.DialerProxy)
+		h := om.GetHandler(sockopt.DialerProxy)
 		if h == nil {
 			return nil, errors.New("there is no outbound handler for dialerProxy")
 		}
@@ -282,6 +322,8 @@ func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 	return effectiveSystemDialer.Dial(ctx, src, dest, sockopt)
 }
 
+// InitSystemDialer sets the DNS client and the outbound manager for a dial whose context carries none
+// (see ContextWithDNSClient and ContextWithOutboundManager). Every new instance sets them.
 func InitSystemDialer(dc dns.Client, om outbound.Manager) {
 	dnsClient = dc
 	obm = om

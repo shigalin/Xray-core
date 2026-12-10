@@ -317,7 +317,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		return errors.New("target not specified.")
 	}
 	ob.Name = "freedom"
-	ob.CanSpliceCopy = 1
+	atomic.StoreInt32(&ob.CanSpliceCopy, 1)
 
 	if !h.usesDialerProxy && len(h.firewall) > 0 {
 		rule := h.firewall[0]

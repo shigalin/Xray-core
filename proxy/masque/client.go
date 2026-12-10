@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.zx2c4.com/wireguard/tun"
@@ -109,7 +110,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 		return errors.New("target not specified")
 	}
 	ob.Name = "masque"
-	ob.CanSpliceCopy = 3
+	atomic.StoreInt32(&ob.CanSpliceCopy, 3)
 
 	xmuxClient, t, err := c.getTunnel(ctx, dialer)
 	if err != nil {

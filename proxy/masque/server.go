@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"golang.zx2c4.com/wireguard/tun"
 
@@ -267,7 +268,7 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 	}
 	inbound := session.InboundFromContext(ctx)
 	inbound.Name = "masque"
-	inbound.CanSpliceCopy = 3
+	atomic.StoreInt32(&inbound.CanSpliceCopy, 3)
 
 	name, pass, _ := sconn.Request().BasicAuth()
 	user := s.validator.get(name, pass)

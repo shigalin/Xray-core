@@ -5,6 +5,7 @@ import (
 	goerrors "errors"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common"
@@ -64,12 +65,12 @@ func (s *Server) Network() []net.Network {
 func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Connection, dispatcher routing.Dispatcher) error {
 	inbound := session.InboundFromContext(ctx)
 	inbound.Name = "socks"
-	inbound.CanSpliceCopy = 2
+	atomic.StoreInt32(&inbound.CanSpliceCopy, 2)
 	inbound.User = &protocol.MemoryUser{
 		Level: s.config.UserLevel,
 	}
 	if !proxy.IsRAWTransportWithoutSecurity(conn) {
-		inbound.CanSpliceCopy = 3
+		atomic.StoreInt32(&inbound.CanSpliceCopy, 3)
 	}
 
 	switch network {
@@ -150,8 +151,8 @@ func (s *Server) processTCP(ctx context.Context, conn stat.Connection, dispatche
 				Email:  inbound.User.Email,
 			})
 		}
-		if inbound.CanSpliceCopy == 2 {
-			inbound.CanSpliceCopy = 1
+		if atomic.LoadInt32(&inbound.CanSpliceCopy) == 2 {
+			atomic.StoreInt32(&inbound.CanSpliceCopy, 1)
 		}
 		if err := dispatcher.DispatchLink(
 			ctx, dest, &transport.Link{

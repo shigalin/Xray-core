@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common"
@@ -218,7 +219,7 @@ func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager st
 		if bandwidthManager != nil {
 			if userLimiter := bandwidthManager.GetUserLimiter(user.Email); userLimiter != nil {
 				limiter = &RateLimitWriter{Writer: link.Writer, Context: limiterContext(ctx), Limiter: userLimiter}
-				sessionInbound.CanSpliceCopy = 3
+				atomic.StoreInt32(&sessionInbound.CanSpliceCopy, 3)
 				if !nativeUplink {
 					// Splice accounting recognizes a SizeStatWriter at the link boundary.
 					link.Writer = limiter

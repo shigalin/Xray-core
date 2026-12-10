@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	proxymanConfig "github.com/xtls/xray-core/app/proxyman"
@@ -290,14 +291,14 @@ func (h *Handler) process(ctx context.Context, link *transport.Link, dialer inte
 		requestAddons.Flow = requestAddons.Flow[:16]
 		fallthrough
 	case vless.XRV:
-		ob.CanSpliceCopy = 2
+		atomic.StoreInt32(&ob.CanSpliceCopy, 2)
 		switch request.Command {
 		case protocol.RequestCommandUDP:
 		case protocol.RequestCommandTCP, protocol.RequestCommandMux, protocol.RequestCommandRvs:
 			var target net.Conn
 			if commonConn, ok := conn.(*encryption.CommonConn); ok {
 				if _, ok := commonConn.Conn.(*encryption.XorConn); ok || !proxy.IsRAWTransportWithoutSecurity(iConn) {
-					ob.CanSpliceCopy = 3 // full-random xorConn / non-RAW transport / another securityConn should not be penetrated
+					atomic.StoreInt32(&ob.CanSpliceCopy, 3) // full-random xorConn / non-RAW transport / another securityConn should not be penetrated
 				}
 				target = commonConn
 			} else if tlsConn, ok := iConn.(*tls.Conn); ok {
@@ -314,7 +315,7 @@ func (h *Handler) process(ctx context.Context, link *transport.Link, dialer inte
 			panic("unknown VLESS request command")
 		}
 	default:
-		ob.CanSpliceCopy = 3
+		atomic.StoreInt32(&ob.CanSpliceCopy, 3)
 	}
 
 	var newCtx context.Context

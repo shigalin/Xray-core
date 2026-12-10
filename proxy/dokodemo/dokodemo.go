@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
@@ -137,7 +138,7 @@ func (d *DokodemoDoor) Process(ctx context.Context, network net.Network, conn st
 
 	inbound := session.InboundFromContext(ctx)
 	inbound.Name = "dokodemo-door"
-	inbound.CanSpliceCopy = 1
+	atomic.StoreInt32(&inbound.CanSpliceCopy, 1)
 	inbound.User = &protocol.MemoryUser{
 		Level: d.config.UserLevel,
 	}

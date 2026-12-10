@@ -2,6 +2,7 @@ package shadowsocks
 
 import (
 	"context"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common"
@@ -88,7 +89,7 @@ func (s *Server) Network() []net.Network {
 func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Connection, dispatcher routing.Dispatcher) error {
 	inbound := session.InboundFromContext(ctx)
 	inbound.Name = "shadowsocks"
-	inbound.CanSpliceCopy = 3
+	atomic.StoreInt32(&inbound.CanSpliceCopy, 3)
 
 	switch network {
 	case net.Network_TCP:

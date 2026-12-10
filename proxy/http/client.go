@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"text/template"
 	"time"
 
@@ -74,7 +75,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 		return errors.New("target not specified.")
 	}
 	ob.Name = "http"
-	ob.CanSpliceCopy = 2
+	atomic.StoreInt32(&ob.CanSpliceCopy, 2)
 	target := ob.Target
 	targetAddr := target.NetAddr()
 
@@ -153,7 +154,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 		return buf.Copy(link.Reader, buf.NewWriter(conn), buf.UpdateActivity(timer))
 	}
 	responseFunc := func() error {
-		ob.CanSpliceCopy = 1
+		atomic.StoreInt32(&ob.CanSpliceCopy, 1)
 		defer timer.SetTimeout(p.Timeouts.UplinkOnly)
 		return buf.Copy(buf.NewReader(conn), link.Writer, buf.UpdateActivity(timer))
 	}

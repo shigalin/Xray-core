@@ -9,6 +9,7 @@ import (
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
+	c "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
@@ -239,6 +240,10 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 	sessionPolicy = h.policyManager.ForLevel(request.User.Level)
 	ctx = policy.ContextWithBufferPolicy(ctx, sessionPolicy.Buffer)
 
+	var cancel context.CancelFunc
+	ctx, cancel = c.ContextWithParents(ctx, request.User.Account.(*vmess.MemoryAccount).Ctx)
+	defer cancel()
+
 	bodyReader, err := svrSession.DecodeRequestBody(request, reader)
 	if err != nil {
 		return errors.New("failed to start decoding").Base(err)
@@ -262,7 +267,7 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 	}
 	// Ordinary VMess keeps the dispatcher pipes for both directional
 	// limiters and the protocol's independent response termination.
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel = context.WithCancel(ctx)
 	defer cancel()
 	timer := signal.CancelAfterInactivity(ctx, cancel, sessionPolicy.Timeouts.ConnectionIdle)
 	outbound, err := dispatcher.Dispatch(ctx, request.Destination())

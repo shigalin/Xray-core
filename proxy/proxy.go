@@ -771,21 +771,23 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net
 		}
 		if splice {
 			errors.LogDebug(ctx, "CopyRawConn splice")
-			statWriter, _ := writer.(*dispatcher.SizeStatWriter)
 			//runtime.Gosched() // necessary
 			timer.SetTimeout(24 * time.Hour) // prevent leak, just in case
 			if inTimer != nil {
 				inTimer.SetTimeout(24 * time.Hour)
 			}
-			w, err := tc.ReadFrom(readerConn)
+			var w int64
+			var err error
+			if statWriter, ok := writer.(*dispatcher.SizeStatWriter); ok {
+				w, err = statWriter.Splice(tc, readerConn)
+			} else {
+				w, err = tc.ReadFrom(readerConn)
+			}
 			if readCounter != nil {
 				readCounter.Add(w) // outbound stats
 			}
 			if writeCounter != nil {
 				writeCounter.Add(w) // inbound stats
-			}
-			if statWriter != nil {
-				statWriter.Counter.Add(w) // user stats
 			}
 			if err != nil && errors.Cause(err) != io.EOF {
 				return err

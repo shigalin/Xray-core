@@ -99,6 +99,10 @@ type DefaultDispatcher struct {
 	stats     stats.Manager
 	bandwidth bandwidth.Manager
 	fdns      dns.FakeDNSEngine
+
+	spliceCtx     context.Context
+	cancelSplices context.CancelFunc
+	spliceMu      sync.RWMutex
 }
 
 func init() {
@@ -123,6 +127,7 @@ func (d *DefaultDispatcher) Init(config *Config, om outbound.Manager, router rou
 	d.policy = pm
 	d.stats = sm
 	d.bandwidth = bm
+	d.spliceCtx, d.cancelSplices = context.WithCancel(context.Background())
 	return nil
 }
 
@@ -137,7 +142,15 @@ func (*DefaultDispatcher) Start() error {
 }
 
 // Close implements common.Closable.
-func (*DefaultDispatcher) Close() error { return nil }
+func (d *DefaultDispatcher) Close() error {
+	if d.cancelSplices != nil {
+		// Interrupt active copies before waiting for their final user counts.
+		d.cancelSplices()
+		d.spliceMu.Lock()
+		d.spliceMu.Unlock()
+	}
+	return nil
+}
 
 func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *transport.Link) {
 	opt := pipe.OptionsFromContext(ctx)
@@ -396,6 +409,9 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 		ctx = session.ContextWithContent(ctx, content)
 	}
 	outbound = WrapLink(ctx, d.policy, d.stats, outbound)
+	if w, ok := outbound.Writer.(*SizeStatWriter); ok {
+		w.dispatcher = d
+	}
 	sniffingRequest := content.SniffingRequest
 	if !sniffingRequest.Enabled {
 		d.routedDispatch(ctx, outbound, destination)

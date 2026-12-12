@@ -750,7 +750,8 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net
 		return readV(ctx, reader, writer, timer, readCounter)
 	}
 	outbounds := session.OutboundsFromContext(ctx)
-	if len(outbounds) == 0 {
+	// A dialerProxy's inner pipe lacks the outer link's user counter.
+	if len(outbounds) == 0 || (inbound.SpliceSingleOutbound && len(outbounds) > 1) {
 		return readV(ctx, reader, writer, timer, readCounter)
 	}
 	for _, ob := range outbounds {

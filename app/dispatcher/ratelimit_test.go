@@ -112,19 +112,31 @@ func TestWrapLinkKeepsStatsWriterOutermost(t *testing.T) {
 		t.Fatalf("AddFeature(bandwidth) error = %v", err)
 	}
 	ctx := context.WithValue(context.Background(), core.XrayKey(1), inst)
-	inbound := &session.Inbound{User: &protocol.MemoryUser{Email: "user@example.com"}, Source: net.TCPDestination(net.IPAddress([]byte{127, 0, 0, 1}), 1234), CanSpliceCopy: 2}
-	ctx = session.ContextWithInbound(ctx, inbound)
-	link := &transport.Link{Reader: stubReader{}, Writer: &stubWriter{}}
-	_ = WrapLink(ctx, downlinkStatsPolicy{}, countingStats{counter: &testCounter{}}, link)
-	if inbound.CanSpliceCopy != 3 {
-		t.Fatalf("limited user CanSpliceCopy = %d, want 3 (kernel splice bypasses the limiter)", inbound.CanSpliceCopy)
-	}
-	stat, ok := link.Writer.(*SizeStatWriter)
-	if !ok {
-		t.Fatalf("outermost writer = %T, want *SizeStatWriter", link.Writer)
-	}
-	if _, ok := stat.Writer.(*RateLimitWriter); !ok {
-		t.Fatalf("writer inside stats = %T, want *RateLimitWriter", stat.Writer)
+	for _, tt := range []struct {
+		inbound session.Inbound
+		want    int32
+	}{
+		{session.Inbound{CanSpliceCopy: 2}, 3},
+		{session.Inbound{Name: "vless", CanSpliceCopy: 2}, 2},
+		{session.Inbound{Name: "vless", CanSpliceCopy: 3}, 3},
+	} {
+		inbound := &tt.inbound
+		inbound.User = &protocol.MemoryUser{Email: "user@example.com"}
+		link := &transport.Link{Reader: stubReader{}, Writer: &stubWriter{}}
+		WrapLink(session.ContextWithInbound(ctx, inbound), downlinkStatsPolicy{}, countingStats{counter: &testCounter{}}, link)
+		if inbound.CanSpliceCopy != tt.want {
+			t.Fatalf("%q CanSpliceCopy = %d, want %d", inbound.Name, inbound.CanSpliceCopy, tt.want)
+		}
+		if tt.want == 2 && !inbound.SpliceSingleOutbound {
+			t.Fatal("limited Vision must not splice past the outer link of a proxy chain")
+		}
+		stat, ok := link.Writer.(*SizeStatWriter)
+		if !ok {
+			t.Fatalf("outermost writer = %T, want *SizeStatWriter", link.Writer)
+		}
+		if _, ok := stat.Writer.(*RateLimitWriter); !ok {
+			t.Fatalf("writer inside stats = %T, want *RateLimitWriter", stat.Writer)
+		}
 	}
 }
 
@@ -138,6 +150,9 @@ func TestWrapLinkKeepsSpliceForUnlimitedUser(t *testing.T) {
 	ctx = session.ContextWithInbound(ctx, inbound)
 	link := &transport.Link{Reader: stubReader{}, Writer: &stubWriter{}}
 	_ = WrapLink(ctx, downlinkStatsPolicy{}, countingStats{counter: &testCounter{}}, link)
+	if inbound.SpliceSingleOutbound {
+		t.Fatal("unexpected splice restriction for an unlimited user")
+	}
 	if inbound.CanSpliceCopy != 2 {
 		t.Fatalf("unlimited user CanSpliceCopy = %d, want 2", inbound.CanSpliceCopy)
 	}
@@ -159,11 +174,15 @@ func TestWrapMuxLinkDoesNotCountDownlinkRejectedByLimiter(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.WithValue(context.Background(), core.XrayKey(1), inst)
-	ctx = session.ContextWithInbound(ctx, &session.Inbound{User: &protocol.MemoryUser{Email: "user@example.com"}})
+	inbound := &session.Inbound{Name: "vless", User: &protocol.MemoryUser{Email: "user@example.com"}, CanSpliceCopy: 2}
+	ctx = session.ContextWithInbound(ctx, inbound)
 	counter := &testCounter{}
 	writer := &stubWriter{}
 	link := WrapLink(ctx, downlinkStatsPolicy{}, countingStats{counter: counter},
 		&transport.Link{Reader: nativeStubReader{}, Writer: writer})
+	if inbound.CanSpliceCopy != 3 {
+		t.Fatalf("limited VLESS Mux CanSpliceCopy = %d, want 3", inbound.CanSpliceCopy)
+	}
 	if err := link.Writer.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("12345"))}); err == nil {
 		t.Fatal("expected oversized batch to be rejected")
 	}

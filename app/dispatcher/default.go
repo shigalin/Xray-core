@@ -219,7 +219,12 @@ func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager st
 		if bandwidthManager != nil {
 			if userLimiter := bandwidthManager.GetUserLimiter(user.Email); userLimiter != nil {
 				limiter = &RateLimitWriter{Writer: link.Writer, Context: limiterContext(ctx), Limiter: userLimiter}
-				atomic.StoreInt32(&sessionInbound.CanSpliceCopy, 3)
+				// Let Vision switch to splice. Only buffered writes pass through the limiter.
+				if nativeUplink || sessionInbound.Name != "vless" {
+					atomic.StoreInt32(&sessionInbound.CanSpliceCopy, 3)
+				} else {
+					sessionInbound.SpliceSingleOutbound = true
+				}
 				if !nativeUplink {
 					// Splice accounting recognizes a SizeStatWriter at the link boundary.
 					link.Writer = limiter

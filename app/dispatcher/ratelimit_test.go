@@ -169,7 +169,8 @@ func (nativeStubReader) ReadMultiBufferTimeout(time.Duration) (buf.MultiBuffer, 
 func TestWrapMuxLinkDoesNotCountDownlinkRejectedByLimiter(t *testing.T) {
 	inst := new(core.Instance)
 	bm := bandwidthfeat.New()
-	bm.SetUserLimiter("user@example.com", rate.NewLimiter(1, 4))
+	lim := rate.NewLimiter(100_000, 0)
+	bm.SetUserLimiter("user@example.com", lim)
 	if err := inst.AddFeature(bm); err != nil {
 		t.Fatal(err)
 	}
@@ -183,14 +184,36 @@ func TestWrapMuxLinkDoesNotCountDownlinkRejectedByLimiter(t *testing.T) {
 	if inbound.CanSpliceCopy != 3 {
 		t.Fatalf("limited VLESS Mux CanSpliceCopy = %d, want 3", inbound.CanSpliceCopy)
 	}
-	if err := link.Writer.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("12345"))}); err == nil {
-		t.Fatal("expected oversized batch to be rejected")
+	if err := link.Writer.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("1234"))}); err == nil {
+		t.Fatal("expected batch with zero burst to be rejected")
 	}
+	lim.SetBurst(4)
 	if err := link.Writer.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("1234"))}); err != nil {
 		t.Fatal(err)
 	}
 	if counter.Value() != 4 || writer.calls != 1 {
 		t.Fatalf("charge=%d writes=%d, want 4 and 1", counter.Value(), writer.calls)
+	}
+}
+
+func TestRateLimitWriterSplitsOversizedBatchAcrossBurst(t *testing.T) {
+	inst := new(core.Instance)
+	bm := bandwidthfeat.New()
+	bm.SetUserLimiter("user@example.com", rate.NewLimiter(100_000, 4))
+	if err := inst.AddFeature(bm); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.WithValue(context.Background(), core.XrayKey(1), inst)
+	ctx = session.ContextWithInbound(ctx, &session.Inbound{User: &protocol.MemoryUser{Email: "user@example.com"}})
+	counter := &testCounter{}
+	writer := &stubWriter{}
+	link := WrapLink(ctx, downlinkStatsPolicy{}, countingStats{counter: counter},
+		&transport.Link{Reader: nativeStubReader{}, Writer: writer})
+	if err := link.Writer.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("0123456789"))}); err != nil {
+		t.Fatalf("WriteMultiBuffer(len > burst) failed: %v", err)
+	}
+	if counter.Value() != 10 || writer.calls != 1 {
+		t.Fatalf("charge=%d writes=%d, want 10 and 1", counter.Value(), writer.calls)
 	}
 }
 

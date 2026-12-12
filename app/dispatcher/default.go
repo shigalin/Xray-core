@@ -243,7 +243,9 @@ func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager st
 			// Mux payloads need framing, so Dispatch's limiter-before-counter order is safe.
 			limiter.Writer = link.Writer
 			link.Writer = limiter
-			waitUplink = limiter.Limiter.WaitN
+			waitUplink = func(ctx context.Context, n int) error {
+				return waitRateLimit(ctx, limiter.Limiter, n)
+			}
 		}
 		if p.Stats.UserOnline {
 			trackOnlineIP(ctx, statsManager, user.Email, sessionInbound.Source.Address.String())

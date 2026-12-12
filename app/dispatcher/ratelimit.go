@@ -46,9 +46,30 @@ func (w *RateLimitWriter) stop() {
 	}
 }
 
+func waitRateLimit(ctx context.Context, lim *rate.Limiter, n int) error {
+	if lim == nil || n <= 0 {
+		return nil
+	}
+	for n > 0 {
+		burst := lim.Burst()
+		if burst <= 0 {
+			return lim.WaitN(ctx, n)
+		}
+		chunk := n
+		if chunk > burst {
+			chunk = burst
+		}
+		if err := lim.WaitN(ctx, chunk); err != nil {
+			return err
+		}
+		n -= chunk
+	}
+	return nil
+}
+
 func (w *RateLimitWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	if w.Limiter != nil {
-		if err := w.Limiter.WaitN(w.waitContext(), int(mb.Len())); err != nil {
+		if err := waitRateLimit(w.waitContext(), w.Limiter, int(mb.Len())); err != nil {
 			buf.ReleaseMulti(mb)
 			return err
 		}

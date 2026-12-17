@@ -46,6 +46,8 @@ type UDPDispatcher struct {
 	conn       *udpConnEntry
 	dispatcher Dispatcher
 	callback   UDPResponseCallback
+	singleLink bool
+	onLinkEnd  func()
 	closed     bool
 }
 
@@ -54,6 +56,12 @@ func NewUDPDispatcher(dispatcher Dispatcher, callback UDPResponseCallback) *UDPD
 		dispatcher: dispatcher,
 		callback:   callback,
 	}
+}
+
+// NewSingleLinkUDPDispatcher reports the end of its only link instead of
+// opening a new one on the next packet. The optional onLinkEnd runs after the last response.
+func NewSingleLinkUDPDispatcher(dispatcher Dispatcher, callback UDPResponseCallback, onLinkEnd func()) *UDPDispatcher {
+	return &UDPDispatcher{dispatcher: dispatcher, callback: callback, singleLink: true, onLinkEnd: onLinkEnd}
 }
 
 // Close closes the active dispatched link and prevents new ones from being created.
@@ -78,6 +86,9 @@ func (v *UDPDispatcher) getLink(ctx context.Context, dest net.Destination) (*udp
 
 	if v.conn != nil {
 		if v.conn.closed.Load() {
+			if v.singleLink {
+				return nil, io.ErrClosedPipe
+			}
 			v.conn = nil
 		} else {
 			return v.conn, nil
@@ -101,7 +112,7 @@ func (v *UDPDispatcher) getLink(ctx context.Context, dest net.Destination) (*udp
 
 	entry.timer = signal.CancelAfterInactivity(ctx, entry.terminate, time.Minute)
 	v.conn = entry
-	go handleUDPInput(ctx, entry, dest, v.callback)
+	go handleUDPInput(ctx, entry, dest, v.callback, v.onLinkEnd)
 	return entry, nil
 }
 
@@ -121,11 +132,18 @@ func (v *UDPDispatcher) Dispatch(ctx context.Context, destination net.Destinatio
 			conn.Close()
 			return err
 		}
+		// A single link cannot reopen after expiry. Upload-only traffic keeps it alive.
+		if v.singleLink {
+			conn.timer.Update()
+		}
 	}
 	return nil
 }
 
-func handleUDPInput(ctx context.Context, conn *udpConnEntry, dest net.Destination, callback UDPResponseCallback) {
+func handleUDPInput(ctx context.Context, conn *udpConnEntry, dest net.Destination, callback UDPResponseCallback, onLinkEnd func()) {
+	if onLinkEnd != nil {
+		defer onLinkEnd()
+	}
 	defer conn.Close()
 
 	input := conn.link.Reader
@@ -139,16 +157,19 @@ func handleUDPInput(ctx context.Context, conn *udpConnEntry, dest net.Destinatio
 		}
 
 		mb, err := input.ReadMultiBuffer()
-		if err != nil {
-			if conn.closed.Load() {
-				errors.LogDebugInner(ctx, err, "UDP input closed locally")
-			} else if !goerrors.Is(err, io.EOF) {
-				errors.LogInfoInner(ctx, err, "failed to handle UDP input")
-			}
-			return
+		// A reader can return the final datagram together with EOF.
+		if err == nil {
+			timer.Update()
 		}
-		timer.Update()
-		for _, b := range mb {
+		for i, b := range mb {
+			// An interrupt can wake a pending read with data still attached.
+			if conn.closed.Load() || ctx.Err() != nil {
+				buf.ReleaseMulti(mb[i:])
+				return
+			}
+			if b == nil {
+				continue
+			}
 			if b.UDP != nil {
 				dest = *b.UDP
 			}
@@ -156,6 +177,14 @@ func handleUDPInput(ctx context.Context, conn *udpConnEntry, dest net.Destinatio
 				Payload: b,
 				Source:  dest,
 			})
+		}
+		if err != nil {
+			if conn.closed.Load() {
+				errors.LogDebugInner(ctx, err, "UDP input closed locally")
+			} else if !goerrors.Is(err, io.EOF) {
+				errors.LogInfoInner(ctx, err, "failed to handle UDP input")
+			}
+			return
 		}
 	}
 }

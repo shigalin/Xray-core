@@ -151,6 +151,45 @@ func TestXrayDialUDPConn(t *testing.T) {
 	}
 }
 
+func TestDialUDPContextCancellation(t *testing.T) {
+	server, err := core.New(&core.Config{
+		App: []*serial.TypedMessage{serial.ToTypedMessage(&dispatcher.Config{})},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+
+	for _, before := range []bool{true, false} {
+		ctx, cancel := context.WithCancel(t.Context())
+		if before {
+			cancel()
+		}
+		conn, err := core.DialUDP(ctx, server)
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		read := make(chan error, 1)
+		go func() {
+			_, _, err := conn.ReadFrom(make([]byte, 1))
+			read <- err
+		}()
+		select {
+		case err := <-read:
+			if err != io.EOF {
+				t.Fatalf("canceled before dial=%t: ReadFrom returned %v, want EOF", before, err)
+			}
+		case <-time.After(2 * time.Second):
+			conn.Close()
+			t.Fatalf("canceled before dial=%t: ReadFrom did not unblock", before)
+		}
+		if err := conn.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestXrayDialUDP(t *testing.T) {
 	udpServer1 := udp.Server{
 		MsgProcessor: xor,

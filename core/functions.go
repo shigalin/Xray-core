@@ -92,9 +92,21 @@ func newUDPPacketConn(ctx context.Context, dispatcher routing.Dispatcher) net.Pa
 		done:  done.New(),
 		ctx:   ctx,
 	}
-	c.dispatcher = routing.NewUDPDispatcher(dispatcher, c.callback)
-	c.stop = context.AfterFunc(ctx, func() { _ = c.Close() })
+	c.dispatcher = routing.NewSingleLinkUDPDispatcher(dispatcher, c.callback, c.linkEnded)
+	// An already canceled context can run the callback before c.stop is assigned.
+	c.stop = context.AfterFunc(ctx, func() { _ = c.close() })
 	return c
+}
+
+// The response loop has finished. Preserve queued replies before EOF unless
+// Close or context cancellation already discarded the queue.
+func (c *udpPacketConn) linkEnded() {
+	c.stop()
+	if c.done.Done() {
+		c.drain()
+		return
+	}
+	_ = c.done.Close()
 }
 
 func (c *udpPacketConn) callback(_ context.Context, packet *udp.Packet) {
@@ -144,14 +156,23 @@ func (c *udpPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 
 func (c *udpPacketConn) Close() error {
 	c.stop()
+	return c.close()
+}
+
+func (c *udpPacketConn) close() error {
 	err := c.done.Close()
 	_ = c.dispatcher.Close()
+	c.drain()
+	return err
+}
+
+func (c *udpPacketConn) drain() {
 	for {
 		select {
 		case packet := <-c.cache:
 			packet.Payload.Release()
 		default:
-			return err
+			return
 		}
 	}
 }

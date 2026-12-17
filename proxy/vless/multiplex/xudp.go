@@ -7,14 +7,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xtls/xray-core/app/policy"
+	"github.com/xtls/xray-core/app/routing"
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/features/stats"
-	"github.com/xtls/xray-core/transport"
 )
 
 // inboundFlow owns native route input and persistent binding state. Its response
@@ -34,7 +33,7 @@ type inboundFlow struct {
 	readyClosed               bool
 	requireAdmission          bool
 	allowUnconfiguredRead     bool
-	admissionLink             *transport.Link
+	admissionLink             *buf.Link
 	admissionDone             chan struct{}
 	completeAdmission         sync.Once
 	rebinding                 bool
@@ -59,7 +58,7 @@ func newInboundFlow(ctx context.Context, id [8]byte, requireAdmission bool) *inb
 
 // SetSessionLink publishes the admission link before the dispatcher wraps it
 // for routing and statistics. The link is used only for re-admission.
-func (x *inboundFlow) SetSessionLink(link transport.Link) {
+func (x *inboundFlow) SetSessionLink(link buf.Link) {
 	if !x.requireAdmission {
 		return
 	}

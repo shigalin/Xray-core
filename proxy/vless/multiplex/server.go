@@ -4,22 +4,21 @@ import (
 	"context"
 	"time"
 
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
 )
 
 type ServerWorker struct {
 	*carrier
-	dispatch func(context.Context, net.Destination, *transport.Link) error
+	dispatch func(context.Context, net.Destination, *buf.Link) error
 	rebinder routing.SessionRebinder
 }
 
-func NewServerWorker(ctx context.Context, dispatch func(context.Context, net.Destination, *transport.Link) error, link *transport.Link, rebinder routing.SessionRebinder) *ServerWorker {
+func NewServerWorker(ctx context.Context, dispatch func(context.Context, net.Destination, *buf.Link) error, link *buf.Link, rebinder routing.SessionRebinder) *ServerWorker {
 	w := &ServerWorker{carrier: newCarrier(ctx, *link, 60*time.Second, false), dispatch: dispatch, rebinder: rebinder}
 	go w.run(ctx, w.handleStatusNew)
 	return w
@@ -33,7 +32,7 @@ func (w *ServerWorker) newFlow(ctx context.Context, id [8]byte) *inboundFlow {
 
 // A non-nil return rejects admission; accepted backend failures use the link.
 func (w *ServerWorker) dispatchFlow(ctx context.Context, dest net.Destination, flow *inboundFlow, output buf.Writer) {
-	err := w.dispatch(ctx, dest, &transport.Link{Reader: flow, Writer: output})
+	err := w.dispatch(ctx, dest, &buf.Link{Reader: flow, Writer: output})
 	flow.finishAdmission()
 	if err == nil {
 		flow.SetUplinkPolicy(nil, nil)

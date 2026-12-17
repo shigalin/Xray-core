@@ -1,24 +1,20 @@
 package inbound_test
 
 import (
-	"context"
 	"strings"
 	"testing"
 
 	"github.com/xtls/xray-core/app/dispatcher"
 	"github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/app/proxyman"
-	"github.com/xtls/xray-core/app/proxyman/inbound"
 	_ "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/core"
-	fstats "github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/proxy/dokodemo"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/finalmask/proxyprotocol"
-	_ "github.com/xtls/xray-core/transport/internet/tcp"
 )
 
 func TestInboundPreflightProxyProtocolValidation(t *testing.T) {
@@ -123,26 +119,28 @@ func TestInboundValidationFailureDoesNotRegisterStats(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer inst.Close()
-	ctx := context.WithValue(context.Background(), core.XrayKey(1), inst)
-
-	_, err = inbound.NewAlwaysOnInboundHandler(ctx, "invalid-in", &proxyman.ReceiverConfig{
-		PortList: &net.PortList{Range: []*net.PortRange{{From: 10080, To: 10080}}},
-		StreamSettings: &internet.StreamConfig{
-			ProtocolName:   "tcp",
-			SocketSettings: &internet.SocketConfig{AcceptProxyProtocol: true},
-			Tcpmasks: []*serial.TypedMessage{
-				serial.ToTypedMessage(&proxyprotocol.Config{Version: 2}),
+	err = core.AddInboundHandler(inst, &core.InboundHandlerConfig{
+		Tag: "invalid-in",
+		ReceiverSettings: serial.ToTypedMessage(&proxyman.ReceiverConfig{
+			PortList: &net.PortList{Range: []*net.PortRange{{From: 10080, To: 10080}}},
+			StreamSettings: &internet.StreamConfig{
+				ProtocolName:   "tcp",
+				SocketSettings: &internet.SocketConfig{AcceptProxyProtocol: true},
+				Tcpmasks: []*serial.TypedMessage{
+					serial.ToTypedMessage(&proxyprotocol.Config{Version: 2}),
+				},
 			},
-		},
-	}, &dokodemo.Config{
-		RewriteAddress:  net.NewIPOrDomain(net.LocalHostIP),
-		RewritePort:     80,
-		AllowedNetworks: []net.Network{net.Network_TCP},
+		}),
+		ProxySettings: serial.ToTypedMessage(&dokodemo.Config{
+			RewriteAddress:  net.NewIPOrDomain(net.LocalHostIP),
+			RewritePort:     80,
+			AllowedNetworks: []net.Network{net.Network_TCP},
+		}),
 	})
-	if err == nil {
-		t.Fatal("NewAlwaysOnInboundHandler succeeded, want proxy-protocol conflict error")
+	if err == nil || !strings.Contains(err.Error(), "finalmask proxy-protocol cannot be combined") {
+		t.Fatalf("AddInboundHandler error = %v, want proxy-protocol conflict", err)
 	}
-	sm := inst.GetFeature(fstats.ManagerType()).(fstats.Manager)
+	sm := inst.Stats
 	for _, name := range []string{
 		"inbound>>>invalid-in>>>traffic>>>uplink",
 		"inbound>>>invalid-in>>>traffic>>>downlink",

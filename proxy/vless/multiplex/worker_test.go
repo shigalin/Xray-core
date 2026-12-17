@@ -8,9 +8,8 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/proxy/vless/multiplex"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 func TestWorkerCloseInterruptsUnderlyingWriter(t *testing.T) {
@@ -20,7 +19,7 @@ func TestWorkerCloseInterruptsUnderlyingWriter(t *testing.T) {
 			outputReader, outputWriter := pipe.New()
 			defer inputWriter.Interrupt()
 			defer outputWriter.Interrupt()
-			link := transport.Link{Reader: inputReader, Writer: outputWriter}
+			link := buf.Link{Reader: inputReader, Writer: outputWriter}
 
 			var worker io.Closer
 			if role == "client" {

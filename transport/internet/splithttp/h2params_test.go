@@ -42,7 +42,7 @@ func Test_ListenXHInvalidH2ParamsReleasesResources(t *testing.T) {
 			},
 		}
 	}
-	addConn := func(conn stat.Connection) { _ = conn.Close() }
+	addConn := func(_ context.Context, conn stat.Connection) { _ = conn.Close() }
 
 	for _, network := range []string{"tcp", "unix"} {
 		for _, tc := range []struct {

@@ -9,19 +9,31 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/routing"
 	appstats "github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
-type testRebinder func(context.Context, *transport.Link) error
+func newFlowCounter(t *testing.T) appstats.Counter {
+	t.Helper()
+	m, err := appstats.NewManager(context.Background(), &appstats.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := m.RegisterCounter("flow")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
 
-func (f testRebinder) RebindSession(ctx context.Context, link *transport.Link) error {
+type testRebinder func(context.Context, *buf.Link) error
+
+func (f testRebinder) RebindSession(ctx context.Context, link *buf.Link) error {
 	return f(ctx, link)
 }
 
@@ -53,8 +65,8 @@ func TestXUDPReuseRechecksAdmission(t *testing.T) {
 				Source: net.TCPDestination(net.LocalHostIP, 10000),
 			})
 			old := newInboundFlow(ctx, id, true)
-			oldCounter := new(appstats.Counter)
-			old.SetSessionLink(transport.Link{Reader: old, Writer: buf.Discard})
+			oldCounter := newFlowCounter(t)
+			old.SetSessionLink(buf.Link{Reader: old, Writer: buf.Discard})
 			old.SetUplinkPolicy(oldCounter, nil)
 			if tc.result != nil {
 				old.response = buf.MultiBuffer{buf.FromBytes([]byte("cached reply"))}
@@ -70,13 +82,13 @@ func TestXUDPReuseRechecksAdmission(t *testing.T) {
 				old.finish(true)
 			})
 			received := make(chan string, 1)
-			freshCounter := new(appstats.Counter)
+			freshCounter := newFlowCounter(t)
 			called := false
 			wireReader, wireWriter := pipe.New()
 			defer wireReader.Interrupt()
 			w := &ServerWorker{
-				carrier: newCarrier(ctx, transport.Link{Writer: wireWriter}, time.Minute, false),
-				dispatch: func(_ context.Context, _ net.Destination, link *transport.Link) error {
+				carrier: newCarrier(ctx, buf.Link{Writer: wireWriter}, time.Minute, false),
+				dispatch: func(_ context.Context, _ net.Destination, link *buf.Link) error {
 					flow := link.Reader.(*inboundFlow)
 					flow.SetSessionLink(*link)
 					flow.SetUplinkPolicy(freshCounter, nil)
@@ -91,7 +103,7 @@ func TestXUDPReuseRechecksAdmission(t *testing.T) {
 			}
 			defer w.Close()
 			meta := &FrameMetadata{GlobalID: id, SessionID: 1, Target: net.UDPDestination(net.LocalHostIP, 53)}
-			w.rebinder = testRebinder(func(ctx context.Context, link *transport.Link) error {
+			w.rebinder = testRebinder(func(ctx context.Context, link *buf.Link) error {
 				if called {
 					t.Error("a competing rebind reached the admission hook")
 					return errors.New("competing rebind")
@@ -185,11 +197,11 @@ func TestXUDPReuseRechecksAdmission(t *testing.T) {
 func TestXUDPReplacementOwnsIDDuringRetirement(t *testing.T) {
 	ctx := context.Background()
 	id := [8]byte{204, 38, 1}
-	oldCarrier := newCarrier(ctx, transport.Link{Writer: buf.Discard}, time.Minute, false)
+	oldCarrier := newCarrier(ctx, buf.Link{Writer: buf.Discard}, time.Minute, false)
 	defer oldCarrier.Close()
 	old := newInboundFlow(ctx, id, true)
 	retired := make(chan struct{})
-	old.SetSessionLink(transport.Link{Reader: old, Writer: testRetiringWriter{buf.Discard, retired}})
+	old.SetSessionLink(buf.Link{Reader: old, Writer: testRetiringWriter{buf.Discard, retired}})
 	old.SetUplinkPolicy(nil, nil)
 	old.binding = &Session{parent: oldCarrier, flow: old, phase: outputOpen}
 	XUDPManager.Lock()
@@ -211,13 +223,13 @@ func TestXUDPReplacementOwnsIDDuringRetirement(t *testing.T) {
 	}()
 	received := make(chan string, 1)
 	next := &ServerWorker{
-		carrier: newCarrier(ctx, transport.Link{Writer: buf.Discard}, time.Minute, false),
-		rebinder: testRebinder(func(context.Context, *transport.Link) error {
+		carrier: newCarrier(ctx, buf.Link{Writer: buf.Discard}, time.Minute, false),
+		rebinder: testRebinder(func(context.Context, *buf.Link) error {
 			oldCarrier.Lock()
 			close(retiring)
 			return routing.ErrSessionNotOwned
 		}),
-		dispatch: func(_ context.Context, _ net.Destination, link *transport.Link) error {
+		dispatch: func(_ context.Context, _ net.Destination, link *buf.Link) error {
 			select {
 			case <-retired:
 			default:
@@ -236,12 +248,12 @@ func TestXUDPReplacementOwnsIDDuringRetirement(t *testing.T) {
 	}
 	defer next.Close()
 	competing := &ServerWorker{
-		carrier: newCarrier(ctx, transport.Link{Writer: buf.Discard}, time.Minute, false),
-		rebinder: testRebinder(func(context.Context, *transport.Link) error {
+		carrier: newCarrier(ctx, buf.Link{Writer: buf.Discard}, time.Minute, false),
+		rebinder: testRebinder(func(context.Context, *buf.Link) error {
 			t.Error("competing carrier reached re-admission during retirement")
 			return errors.New("unexpected re-admission")
 		}),
-		dispatch: func(context.Context, net.Destination, *transport.Link) error {
+		dispatch: func(context.Context, net.Destination, *buf.Link) error {
 			t.Error("competing carrier dispatched during retirement")
 			return errors.New("unexpected dispatch")
 		},
@@ -303,13 +315,13 @@ func TestMuxUplinkAccountingAtAdmissionAndRetirement(t *testing.T) {
 	for _, name := range []string{"accepted", "rate wait canceled", "retired before policy", "rebind in progress"} {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
-			carrier := newCarrier(ctx, transport.Link{Writer: buf.Discard}, time.Minute, false)
+			carrier := newCarrier(ctx, buf.Link{Writer: buf.Discard}, time.Minute, false)
 			defer carrier.Close()
 			flow := newInboundFlow(ctx, [8]byte{1}, true)
 			binding := &Session{parent: carrier, flow: flow, phase: outputOpen}
 			flow.binding = binding
-			counter := new(appstats.Counter)
-			flow.SetSessionLink(transport.Link{Reader: flow, Writer: buf.Discard})
+			counter := newFlowCounter(t)
+			flow.SetSessionLink(buf.Link{Reader: flow, Writer: buf.Discard})
 			waiting, released := make(chan struct{}), make(chan struct{})
 			switch name {
 			case "rebind in progress":
@@ -383,7 +395,7 @@ func TestMuxUplinkAccountingAtAdmissionAndRetirement(t *testing.T) {
 func TestXUDPDownlinkCounterStopsWhenFlowIsInterrupted(t *testing.T) {
 	flow := newInboundFlow(context.Background(), [8]byte{1}, false)
 	out := &flowOutput{flow}
-	counter := new(appstats.Counter)
+	counter := newFlowCounter(t)
 	out.SetDownlinkCounter(counter)
 	if err := out.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("old"))}); err != nil {
 		t.Fatal(err)
@@ -410,7 +422,7 @@ func TestXUDPPendingRetirementWaitsForLeasePublication(t *testing.T) {
 	retired := make(chan struct{})
 	done := make(chan struct{})
 	publish := sync.OnceFunc(func() {
-		flow.SetSessionLink(transport.Link{Reader: flow, Writer: testRetiringWriter{buf.Discard, retired}})
+		flow.SetSessionLink(buf.Link{Reader: flow, Writer: testRetiringWriter{buf.Discard, retired}})
 	})
 	defer publish()
 	go func() {

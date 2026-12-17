@@ -8,7 +8,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/app/policy"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
@@ -16,17 +17,9 @@ import (
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/uuid"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/core/runtime"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
-
-func init() {
-	common.Must(common.RegisterConfig((*RelayServerConfig)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		return NewRelayServer(ctx, config.(*RelayServerConfig))
-	}))
-}
 
 type relayDest struct {
 	destination net.Destination
@@ -42,10 +35,11 @@ type RelayInbound struct {
 	relayBlock    cipher.Block
 	destinations  map[[AESBlockSize]byte]*relayDest
 	udpSessions   *UDPSessionManager
-	policyManager policy.Manager
+	policyManager *policy.Instance
 }
 
 func NewRelayServer(ctx context.Context, config *RelayServerConfig) (*RelayInbound, error) {
+	instance := runtime.MustFromContext(ctx)
 	networks := config.Network
 	if len(networks) == 0 {
 		networks = []net.Network{
@@ -72,7 +66,6 @@ func NewRelayServer(ctx context.Context, config *RelayServerConfig) (*RelayInbou
 		return nil, err
 	}
 
-	v := core.MustFromContext(ctx)
 	i := &RelayInbound{
 		networks:      networks,
 		method:        method,
@@ -80,7 +73,7 @@ func NewRelayServer(ctx context.Context, config *RelayServerConfig) (*RelayInbou
 		relayBlock:    relayBlock,
 		destinations:  make(map[[AESBlockSize]byte]*relayDest),
 		udpSessions:   NewUDPSessionManager(500 * time.Second),
-		policyManager: v.GetFeature(policy.ManagerType()).(policy.Manager),
+		policyManager: instance.Policy,
 	}
 
 	for idx, d := range config.Destinations {

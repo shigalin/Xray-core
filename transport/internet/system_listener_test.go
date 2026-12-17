@@ -13,10 +13,12 @@ import (
 
 	"github.com/pires/go-proxyproto"
 	"github.com/xtls/xray-core/common"
+	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
+	_ "github.com/xtls/xray-core/core" // Install the default transport table.
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/finalmask/proxyprotocol"
-	"github.com/xtls/xray-core/transport/internet/tcp"
+	"github.com/xtls/xray-core/transport/internet/raw"
 )
 
 func TestRegisterListenerController(t *testing.T) {
@@ -28,7 +30,7 @@ func TestRegisterListenerController(t *testing.T) {
 		})
 	}))
 
-	conn, err := internet.ListenSystemPacket(context.Background(), &net.UDPAddr{
+	conn, err := internet.ListenSystemUDP(context.Background(), &net.UDPAddr{
 		IP: net.IPv4zero,
 	}, nil)
 	common.Must(err)
@@ -75,7 +77,7 @@ func TestListenProxyProtocolTrustedIPs(t *testing.T) {
 	}
 
 	t.Run("trusted peer requires PROXY header and rewrites RemoteAddr", func(t *testing.T) {
-		ln, err := internet.ListenSystem(context.Background(), &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}, &internet.SocketConfig{
+		ln, err := internet.ListenSystemTCP(context.Background(), &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}, &internet.SocketConfig{
 			ProxyProtocolTrustedIps: []string{"127.0.0.1"},
 		})
 		if err != nil {
@@ -109,7 +111,7 @@ func TestListenProxyProtocolTrustedIPs(t *testing.T) {
 	})
 
 	t.Run("untrusted peer skips PROXY header and cannot spoof RemoteAddr", func(t *testing.T) {
-		ln, err := internet.ListenSystem(context.Background(), &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}, &internet.SocketConfig{
+		ln, err := internet.ListenSystemTCP(context.Background(), &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}, &internet.SocketConfig{
 			ProxyProtocolTrustedIps: []string{"198.51.100.0/24"},
 		})
 		if err != nil {
@@ -154,7 +156,7 @@ func TestListenProxyProtocolTrustedIPs(t *testing.T) {
 	})
 
 	t.Run("acceptProxyProtocol without trusted IPs requires PROXY header from all peers", func(t *testing.T) {
-		ln, err := internet.ListenSystem(context.Background(), &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}, &internet.SocketConfig{
+		ln, err := internet.ListenSystemTCP(context.Background(), &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}, &internet.SocketConfig{
 			AcceptProxyProtocol: true,
 		})
 		if err != nil {
@@ -183,7 +185,7 @@ func TestListenProxyProtocolTrustedIPs(t *testing.T) {
 	})
 
 	t.Run("invalid trusted IPs rejected", func(t *testing.T) {
-		_, err := internet.ListenSystem(context.Background(), &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}, &internet.SocketConfig{
+		_, err := internet.ListenSystemTCP(context.Background(), &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}, &internet.SocketConfig{
 			ProxyProtocolTrustedIps: []string{"bad-ip"},
 		})
 		if err == nil {
@@ -193,7 +195,7 @@ func TestListenProxyProtocolTrustedIPs(t *testing.T) {
 
 	t.Run("unix listener rejects proxyProtocolTrustedIPs", func(t *testing.T) {
 		sockPath := filepath.Join(t.TempDir(), "test.sock")
-		_, err := internet.ListenSystem(context.Background(), &net.UnixAddr{Name: sockPath, Net: "unix"}, &internet.SocketConfig{
+		_, err := internet.ListenSystemTCP(context.Background(), &net.UnixAddr{Name: sockPath, Net: "unix"}, &internet.SocketConfig{
 			ProxyProtocolTrustedIps: []string{"127.0.0.1"},
 		})
 		if err == nil {
@@ -201,7 +203,7 @@ func TestListenProxyProtocolTrustedIPs(t *testing.T) {
 		}
 	})
 
-	t.Run("ValidateInboundTCP/Unix and FinalMask.Listen reject invalid or conflicting proxy-protocol configs while ToMemoryStreamConfig allows outbounds", func(t *testing.T) {
+	t.Run("ValidateInboundTCP/Unix and raw.ListenTCP reject invalid or conflicting proxy-protocol configs while ToMemoryStreamConfig allows outbounds", func(t *testing.T) {
 		for _, tc := range []struct {
 			name string
 			cfg  *internet.StreamConfig
@@ -225,7 +227,7 @@ func TestListenProxyProtocolTrustedIPs(t *testing.T) {
 					TransportSettings: []*internet.TransportConfig{
 						{
 							ProtocolName: "tcp",
-							Settings:     serial.ToTypedMessage(&tcp.Config{AcceptProxyProtocol: true}),
+							Settings:     serial.ToTypedMessage(&raw.Config{AcceptProxyProtocol: true}),
 						},
 					},
 					Tcpmasks: []*serial.TypedMessage{
@@ -243,12 +245,12 @@ func TestListenProxyProtocolTrustedIPs(t *testing.T) {
 				if err == nil || !strings.Contains(err.Error(), "proxy-protocol") {
 					t.Fatalf("ValidateInboundTCP(%s) error = %v, want proxy-protocol conflict error", tc.name, err)
 				}
-				ln, err := mss.FinalMask.Listen(context.Background(), &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+				ln, err := raw.ListenTCP(context.Background(), xnet.LocalHostIP, 1, mss, nil)
 				if ln != nil {
 					_ = ln.Close()
 				}
 				if err == nil || !strings.Contains(err.Error(), "proxy-protocol") {
-					t.Fatalf("FinalMask.Listen(%s) error = %v, want proxy-protocol conflict error", tc.name, err)
+					t.Fatalf("raw.ListenTCP(%s) error = %v, want proxy-protocol conflict error", tc.name, err)
 				}
 			})
 		}

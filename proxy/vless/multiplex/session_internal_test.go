@@ -8,12 +8,11 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/common/buf"
-	"github.com/xtls/xray-core/transport"
 )
 
 func TestXUDPDetachPreservesNativeRoute(t *testing.T) {
 	ctx := context.Background()
-	carrier := newCarrier(ctx, transport.Link{Writer: buf.Discard}, time.Minute, false)
+	carrier := newCarrier(ctx, buf.Link{Writer: buf.Discard}, time.Minute, false)
 	t.Cleanup(func() { carrier.Close() })
 	flow := newInboundFlow(ctx, [8]byte{1}, false)
 	flow.SetUplinkPolicy(nil, nil)

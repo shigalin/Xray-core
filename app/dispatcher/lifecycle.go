@@ -3,9 +3,9 @@ package dispatcher
 import (
 	"sync"
 
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
-	"github.com/xtls/xray-core/features/routing"
 )
 
 // Notify only when this direction ends; EOF on the opposite direction is a

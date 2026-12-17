@@ -7,23 +7,21 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/outbound"
+	"github.com/xtls/xray-core/app/policy"
+	"github.com/xtls/xray-core/app/router"
+	routing_session "github.com/xtls/xray-core/app/router/session"
+	"github.com/xtls/xray-core/app/routing"
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/bandwidth"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/routing"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
-	"github.com/xtls/xray-core/features/stats"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 var errSniffingTimeout = errors.New("timeout on sniffing")
@@ -93,47 +91,22 @@ func (r *cachedReader) Interrupt() {
 
 // DefaultDispatcher is a default implementation of Dispatcher.
 type DefaultDispatcher struct {
-	ohm       outbound.Manager
-	router    routing.Router
-	policy    policy.Manager
-	stats     stats.Manager
-	bandwidth bandwidth.Manager
-	fdns      dns.FakeDNSEngine
-
-	spliceCtx     context.Context
-	cancelSplices context.CancelFunc
-	spliceMu      sync.RWMutex
-}
-
-func init() {
-	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		d := new(DefaultDispatcher)
-		if err := core.RequireFeatures(ctx, func(om outbound.Manager, router routing.Router, pm policy.Manager, sm stats.Manager, bm bandwidth.Manager, dc dns.Client) error {
-			core.OptionalFeatures(ctx, func(fdns dns.FakeDNSEngine) {
-				d.fdns = fdns
-			})
-			return d.Init(config.(*Config), om, router, pm, sm, bm)
-		}); err != nil {
-			return nil, err
-		}
-		return d, nil
-	}))
+	ohm     outbound.Manager
+	router  *router.Router
+	policy  *policy.Instance
+	stats   *stats.Instance
+	fdns    dns.FakeDNSEngine
+	splices *buf.SpliceGroup
 }
 
 // Init initializes DefaultDispatcher.
-func (d *DefaultDispatcher) Init(config *Config, om outbound.Manager, router routing.Router, pm policy.Manager, sm stats.Manager, bm bandwidth.Manager) error {
+func (d *DefaultDispatcher) Init(om outbound.Manager, router *router.Router, pm *policy.Instance, sm *stats.Instance, fakeDNS dns.FakeDNSEngine) {
 	d.ohm = om
 	d.router = router
 	d.policy = pm
 	d.stats = sm
-	d.bandwidth = bm
-	d.spliceCtx, d.cancelSplices = context.WithCancel(context.Background())
-	return nil
-}
-
-// Type implements common.HasType.
-func (*DefaultDispatcher) Type() interface{} {
-	return routing.DispatcherType()
+	d.fdns = fakeDNS
+	d.splices = buf.NewSpliceGroup()
 }
 
 // Start implements common.Runnable.
@@ -143,26 +116,23 @@ func (*DefaultDispatcher) Start() error {
 
 // Close implements common.Closable.
 func (d *DefaultDispatcher) Close() error {
-	if d.cancelSplices != nil {
-		// Interrupt active copies before waiting for their final user counts.
-		d.cancelSplices()
-		d.spliceMu.Lock()
-		d.spliceMu.Unlock()
+	if d.splices != nil {
+		d.splices.Stop()
 	}
 	return nil
 }
 
-func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *transport.Link) {
+func (d *DefaultDispatcher) getLink(ctx context.Context) (*buf.Link, *buf.Link) {
 	opt := pipe.OptionsFromContext(ctx)
 	uplinkReader, uplinkWriter := pipe.New(opt...)
 	downlinkReader, downlinkWriter := pipe.New(opt...)
 
-	inboundLink := &transport.Link{
+	inboundLink := &buf.Link{
 		Reader: downlinkReader,
 		Writer: uplinkWriter,
 	}
 
-	outboundLink := &transport.Link{
+	outboundLink := &buf.Link{
 		Reader: uplinkReader,
 		Writer: downlinkWriter,
 	}
@@ -178,23 +148,23 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 		if p.Stats.UserUplink {
 			name := "user>>>" + user.Email + ">>>traffic>>>uplink"
 			if c, _ := d.stats.GetOrRegisterCounter(name); c != nil {
-				inboundLink.Writer = &SizeStatWriter{
+				inboundLink.Writer = &buf.SizeStatWriter{
 					Counter: c,
 					Writer:  inboundLink.Writer,
 				}
 			}
 		}
-		inboundLink.Writer = applyBandwidthLimit(ctx, inboundLink.Writer, d.bandwidth, user)
+		inboundLink.Writer = applyBandwidthLimit(ctx, inboundLink.Writer, &d.policy.Bandwidth, user)
 		if p.Stats.UserDownlink {
 			name := "user>>>" + user.Email + ">>>traffic>>>downlink"
 			if c, _ := d.stats.GetOrRegisterCounter(name); c != nil {
-				outboundLink.Writer = &SizeStatWriter{
+				outboundLink.Writer = &buf.SizeStatWriter{
 					Counter: c,
 					Writer:  outboundLink.Writer,
 				}
 			}
 		}
-		outboundLink.Writer = applyBandwidthLimit(ctx, outboundLink.Writer, d.bandwidth, user)
+		outboundLink.Writer = applyBandwidthLimit(ctx, outboundLink.Writer, &d.policy.Bandwidth, user)
 
 		if p.Stats.UserOnline {
 			trackOnlineIP(ctx, d.stats, user.Email, sessionInbound.Source.Address.String())
@@ -207,7 +177,7 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 	return inboundLink, outboundLink
 }
 
-func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager stats.Manager, link *transport.Link) *transport.Link {
+func WrapLink(ctx context.Context, policyManager *policy.Instance, statsManager *stats.Instance, link *buf.Link) *buf.Link {
 	sessionInbound := session.InboundFromContext(ctx)
 	var user *protocol.MemoryUser
 	if sessionInbound != nil {
@@ -218,10 +188,6 @@ func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager st
 	native, nativeUplink := link.Reader.(routing.UplinkPolicyReceiver)
 	var waitUplink func(context.Context, int) error
 
-	var bandwidthManager bandwidth.Manager
-	if feat := core.MustFromContext(ctx).GetFeature(bandwidth.ManagerType()); feat != nil {
-		bandwidthManager, _ = feat.(bandwidth.Manager)
-	}
 	if user != nil && len(user.Email) > 0 {
 		p := policyManager.ForLevel(user.Level)
 		if p.Stats.UserUplink {
@@ -229,26 +195,24 @@ func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager st
 			uplinkCounter, _ = statsManager.GetOrRegisterCounter(name)
 		}
 		var limiter *RateLimitWriter
-		if bandwidthManager != nil {
-			if userLimiter := bandwidthManager.GetUserLimiter(user.Email); userLimiter != nil {
-				limiter = &RateLimitWriter{Writer: link.Writer, Context: limiterContext(ctx), Limiter: userLimiter}
-				// Let Vision switch to splice. Only buffered writes pass through the limiter.
-				if nativeUplink || sessionInbound.Name != "vless" {
-					atomic.StoreInt32(&sessionInbound.CanSpliceCopy, 3)
-				} else {
-					sessionInbound.SpliceSingleOutbound = true
-				}
-				if !nativeUplink {
-					// Splice accounting recognizes a SizeStatWriter at the link boundary.
-					link.Writer = limiter
-				}
+		if userLimiter := policyManager.Bandwidth.GetUserLimiter(user.Email); userLimiter != nil {
+			limiter = &RateLimitWriter{Writer: link.Writer, Context: limiterContext(ctx), Limiter: userLimiter}
+			// Let Vision switch to splice. Only buffered writes pass through the limiter.
+			if nativeUplink || sessionInbound.Name != "vless" {
+				atomic.StoreInt32(&sessionInbound.CanSpliceCopy, 3)
+			} else {
+				sessionInbound.SpliceSingleOutbound = true
+			}
+			if !nativeUplink {
+				// Splice accounting recognizes a buf.SizeStatWriter at the link boundary.
+				link.Writer = limiter
 			}
 		}
 		if p.Stats.UserDownlink {
 			name := "user>>>" + user.Email + ">>>traffic>>>downlink"
 			if c, _ := statsManager.GetOrRegisterCounter(name); c != nil {
 				if writer, ok := link.Writer.(interface{ SetDownlinkCounter(stats.Counter) bool }); !ok || !writer.SetDownlinkCounter(c) {
-					link.Writer = &SizeStatWriter{Counter: c, Writer: link.Writer}
+					link.Writer = &buf.SizeStatWriter{Counter: c, Writer: link.Writer}
 				}
 			}
 		}
@@ -273,7 +237,7 @@ func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager st
 	return link
 }
 
-func trackOnlineIP(ctx context.Context, sm stats.Manager, email, ip string) {
+func trackOnlineIP(ctx context.Context, sm *stats.Instance, email, ip string) {
 	name := "user>>>" + email + ">>>online"
 	if om, _ := sm.GetOrRegisterOnlineMap(name); om != nil {
 		om.AddIP(ip)
@@ -322,7 +286,7 @@ func limiterContext(ctx context.Context) context.Context {
 	return ctx
 }
 
-func applyBandwidthLimit(ctx context.Context, writer buf.Writer, limiter bandwidth.Manager, user *protocol.MemoryUser) buf.Writer {
+func applyBandwidthLimit(ctx context.Context, writer buf.Writer, limiter *policy.Bandwidth, user *protocol.MemoryUser) buf.Writer {
 	if limiter == nil || user == nil || user.Email == "" {
 		return writer
 	}
@@ -334,7 +298,7 @@ func applyBandwidthLimit(ctx context.Context, writer buf.Writer, limiter bandwid
 }
 
 // Dispatch implements routing.Dispatcher.
-func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destination) (*transport.Link, error) {
+func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destination) (*buf.Link, error) {
 	if !destination.IsValid() {
 		panic("Dispatcher: Invalid destination.")
 	}
@@ -362,7 +326,7 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 				reader: outbound.Reader.(*pipe.Reader),
 			}
 			outbound.Reader = cReader
-			result, err := sniffer(ctx, cReader, sniffingRequest.MetadataOnly, destination.Network)
+			result, err := d.sniff(ctx, cReader, sniffingRequest.MetadataOnly, destination.Network)
 			if err == nil {
 				content.Protocol = result.Protocol()
 			}
@@ -391,7 +355,7 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 }
 
 // DispatchLink implements routing.Dispatcher.
-func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.Destination, outbound *transport.Link) error {
+func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.Destination, outbound *buf.Link) error {
 	if !destination.IsValid() {
 		return errors.New("Dispatcher: Invalid destination.")
 	}
@@ -409,8 +373,8 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 		ctx = session.ContextWithContent(ctx, content)
 	}
 	outbound = WrapLink(ctx, d.policy, d.stats, outbound)
-	if w, ok := outbound.Writer.(*SizeStatWriter); ok {
-		w.dispatcher = d
+	if w, ok := outbound.Writer.(*buf.SizeStatWriter); ok {
+		w.Splices = d.splices
 	}
 	sniffingRequest := content.SniffingRequest
 	if !sniffingRequest.Enabled {
@@ -420,7 +384,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			reader: outbound.Reader.(buf.TimeoutReader),
 		}
 		outbound.Reader = cReader
-		result, err := sniffer(ctx, cReader, sniffingRequest.MetadataOnly, destination.Network)
+		result, err := d.sniff(ctx, cReader, sniffingRequest.MetadataOnly, destination.Network)
 		if err == nil {
 			content.Protocol = result.Protocol()
 		}
@@ -448,11 +412,11 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 	return nil
 }
 
-func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, network net.Network) (SniffResult, error) {
+func (d *DefaultDispatcher) sniff(ctx context.Context, cReader *cachedReader, metadataOnly bool, network net.Network) (SniffResult, error) {
 	payload := buf.NewWithSize(32767)
 	defer payload.Release()
 
-	sniffer := NewSniffer(ctx)
+	sniffer := NewSniffer(d.fdns)
 
 	metaresult, metadataErr := sniffer.SniffMetadata(ctx)
 
@@ -504,7 +468,7 @@ func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, netw
 	return contentResult, contentErr
 }
 
-func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.Link, destination net.Destination) {
+func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *buf.Link, destination net.Destination) {
 	if observer, ok := routing.SessionLifecycleFromContext(ctx).(routing.OutboundObserver); ok {
 		defer observer.OutboundReturned()
 	}

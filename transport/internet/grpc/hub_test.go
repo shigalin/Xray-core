@@ -16,10 +16,10 @@ func TestListenUnixRejectsProxyProtocolTrustedIPs(t *testing.T) {
 	ln, err := grpc.Listen(context.Background(), net.DomainAddress(sockPath), 0, &internet.MemoryStreamConfig{
 		ProtocolName:     "grpc",
 		ProtocolSettings: &grpc.Config{},
-		SocketSettings: &internet.SocketConfig{
+		FinalMask: internet.FinalMask{SocketSettings: &internet.SocketConfig{
 			ProxyProtocolTrustedIps: []string{"127.0.0.1"},
-		},
-	}, func(stat.Connection) {})
+		}},
+	}, func(context.Context, stat.Connection) {})
 	if err == nil {
 		if ln != nil {
 			_ = ln.Close()

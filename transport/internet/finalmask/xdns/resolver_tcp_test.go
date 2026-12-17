@@ -1,6 +1,7 @@
 package xdns
 
 import (
+	"context"
 	"errors"
 	"io"
 	stdnet "net"
@@ -10,7 +11,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/transport/internet/finalmask"
+	"github.com/xtls/xray-core/transport/internet"
 )
 
 type resolverTestConn struct {
@@ -88,7 +89,7 @@ func TestTCPResolverCloseInterruptsIO(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			connections := make(chan *resolverTestConn, 2)
 			requests := make(chan struct{}, 2)
-			dialer := &finalmask.Dialer{DialTCP: func(net.Destination) (net.Conn, error) {
+			dialer := &internet.MaskDialer{DialTCP: func(context.Context, net.Destination) (net.Conn, error) {
 				client, server := stdnet.Pipe()
 				c := &resolverTestConn{Conn: client, writing: make(chan struct{}), closed: make(chan struct{})}
 				t.Cleanup(func() { client.Close(); server.Close() })
@@ -106,7 +107,7 @@ func TestTCPResolverCloseInterruptsIO(t *testing.T) {
 				}
 				return c, nil
 			}}
-			resolver, err := NewTCPResolver(&ResolverProto{Addr: "127.0.0.1:53", Worker: 2}, dialer)
+			resolver, err := NewTCPResolver(t.Context(), &ResolverProto{Addr: "127.0.0.1:53", Worker: 2}, dialer)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -161,8 +162,8 @@ func TestTCPResolverClosesLateDial(t *testing.T) {
 	c := &resolverTestConn{Conn: client, writing: make(chan struct{}), closed: make(chan struct{})}
 	dialing, release := make(chan struct{}), make(chan struct{})
 	testDone := t.Context().Done()
-	resolver, err := NewTCPResolver(&ResolverProto{Addr: "127.0.0.1:53", Worker: 1}, &finalmask.Dialer{
-		DialTCP: func(net.Destination) (net.Conn, error) {
+	resolver, err := NewTCPResolver(t.Context(), &ResolverProto{Addr: "127.0.0.1:53", Worker: 1}, &internet.MaskDialer{
+		DialTCP: func(context.Context, net.Destination) (net.Conn, error) {
 			close(dialing)
 			select {
 			case <-release:
@@ -205,11 +206,11 @@ func TestXDNSClientCloseInterruptsBlockedWriteTo(t *testing.T) {
 	defer client.Close()
 	defer server.Close()
 	c := &resolverTestConn{Conn: client, writing: make(chan struct{}), closed: make(chan struct{})}
-	packetConn, err := NewClient(&Config{
+	packetConn, err := NewClient(t.Context(), &Config{
 		Domains:   []*DomainProto{{Name: "example.com", LenLimit: 255, LabelLimit: 63}},
 		Resolvers: []*ResolverProto{{Type: "tcp", Addr: "127.0.0.1:53", Worker: 1}},
 		ExtraPoll: 1,
-	}, &finalmask.Dialer{DialTCP: func(net.Destination) (net.Conn, error) { return c, nil }})
+	}, &internet.MaskDialer{DialTCP: func(context.Context, net.Destination) (net.Conn, error) { return c, nil }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -253,10 +254,10 @@ func TestXDNSClientCloseInterruptsBlockedWriteTo(t *testing.T) {
 func TestXDNSClientCloseInterruptsReadFromDuringDial(t *testing.T) {
 	dialing := make(chan struct{})
 	testDone := t.Context().Done()
-	packetConn, err := NewClient(&Config{
+	packetConn, err := NewClient(t.Context(), &Config{
 		Domains:   []*DomainProto{{Name: "example.com", LenLimit: 255, LabelLimit: 63}},
 		Resolvers: []*ResolverProto{{Type: "tcp", Addr: "127.0.0.1:53", Worker: 1}},
-	}, &finalmask.Dialer{DialTCP: func(net.Destination) (net.Conn, error) {
+	}, &internet.MaskDialer{DialTCP: func(context.Context, net.Destination) (net.Conn, error) {
 		close(dialing)
 		<-testDone
 		return nil, io.ErrClosedPipe

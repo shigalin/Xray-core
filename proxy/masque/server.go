@@ -11,9 +11,8 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"golang.zx2c4.com/wireguard/tun"
-
-	"github.com/xtls/xray-core/common"
+	proxyman "github.com/xtls/xray-core/app/proxyman/inbound"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/buf"
 	c "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
@@ -21,16 +20,14 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/core/runtime"
 	xtun "github.com/xtls/xray-core/proxy/tun"
 	"github.com/xtls/xray-core/proxy/wireguard"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/masque"
 	"github.com/xtls/xray-core/transport/internet/masque/connectip"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/internet/tls"
+	"golang.zx2c4.com/wireguard/tun"
 )
 
 const (
@@ -122,9 +119,9 @@ func (t *serverTunnel) close() {
 }
 
 func NewServer(ctx context.Context, config *ServerConfig) (*Server, error) {
-	v := core.MustFromContext(ctx)
-
-	streamSettings := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig)
+	parent := proxyman.FromContext(ctx)
+	instance := runtime.MustFromContext(ctx)
+	streamSettings := parent.StreamSettings
 	if _, ok := streamSettings.ProtocolSettings.(*masque.Config); !ok {
 		return nil, errors.New("not masque transport")
 	}
@@ -138,7 +135,7 @@ func NewServer(ctx context.Context, config *ServerConfig) (*Server, error) {
 		if err != nil {
 			return nil, errors.New("failed to get MASQUE user").Base(err)
 		}
-		if err := users.add(u); err != nil {
+		if err := users.add(ctx, u); err != nil {
 			return nil, errors.New("failed to add user").Base(err)
 		}
 	}
@@ -170,20 +167,16 @@ func NewServer(ctx context.Context, config *ServerConfig) (*Server, error) {
 	}
 	s := &Server{
 		validator:  users,
-		dispatcher: v.GetFeature(routing.DispatcherType()).(routing.Dispatcher),
-		ctx:        core.ToBackgroundDetachedContext(ctx),
+		tag:        parent.Tag,
+		sniffing:   parent.SniffingRequest,
+		dispatcher: instance.Dispatcher,
+		ctx:        ctx,
 		mtu:        mtu,
 		pools:      pools,
 		local:      local,
 		tunnels:    make(map[netip.Addr]*serverTunnel),
 	}
-	if inbound := session.InboundFromContext(ctx); inbound != nil {
-		s.tag = inbound.Tag
-	}
-	if content := session.ContentFromContext(ctx); content != nil {
-		s.sniffing = content.SniffingRequest
-	}
-	dev, _, err := wireguard.CreateNetTUN(local, nil, mtu, s)
+	dev, _, err := wireguard.CreateNetTUN(ctx, local, nil, mtu, s)
 	if err != nil {
 		return nil, err
 	}
@@ -223,7 +216,7 @@ func (s *Server) Close() error {
 }
 
 func (s *Server) AddUser(ctx context.Context, user *protocol.MemoryUser) error {
-	return s.validator.add(user)
+	return s.validator.add(s.ctx, user)
 }
 
 func (s *Server) RemoveUser(ctx context.Context, email string) error {
@@ -319,7 +312,7 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 	if err := ipConn.AdvertiseRoute(fullRoutes(t.addrs)); err != nil {
 		return err
 	}
-	go serveAddressRequests(t)
+	go serveAddressRequests(ctx, t)
 
 	ctx = log.ContextWithAccessMessage(ctx, &log.AccessMessage{
 		From:   conn.RemoteAddr(),
@@ -342,9 +335,9 @@ func fullRoutes(addrs []netip.Addr) []connectip.IPRoute {
 	return routes
 }
 
-func serveAddressRequests(t *serverTunnel) {
+func serveAddressRequests(ctx context.Context, t *serverTunnel) {
 	for {
-		req, err := t.ipConn.ReceiveAddressRequest(context.Background())
+		req, err := t.ipConn.ReceiveAddressRequest(ctx)
 		if err != nil {
 			return
 		}
@@ -512,7 +505,7 @@ func (s *Server) HandleConnection(conn net.Conn, dest net.Destination) {
 	}
 	defer t.untrack(conn)
 
-	ctx, cancel := c.ContextWithParents(s.ctx, t.user.Account.(*MemoryAccount).Ctx)
+	ctx, cancel := context.WithCancel(t.user.Account.(*MemoryAccount).Ctx)
 	defer cancel()
 	ctx = c.ContextWithID(ctx, session.NewID())
 	inbound := session.Inbound{
@@ -539,17 +532,11 @@ func (s *Server) HandleConnection(conn net.Conn, dest net.Destination) {
 	if dest.Network == net.Network_TCP {
 		writer = &xtun.TCPWriter{Writer: writer}
 	}
-	link := &transport.Link{
+	link := &buf.Link{
 		Reader: &buf.TimeoutWrapperReader{Reader: buf.NewReader(conn)},
 		Writer: writer,
 	}
 	if err := s.dispatcher.DispatchLink(ctx, dest, link); err != nil {
 		errors.LogError(ctx, errors.New("connection closed").Base(err))
 	}
-}
-
-func init() {
-	common.Must(common.RegisterConfig((*ServerConfig)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		return NewServer(ctx, config.(*ServerConfig))
-	}))
 }

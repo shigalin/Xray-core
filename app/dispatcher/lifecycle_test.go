@@ -7,19 +7,18 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/outbound"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 func TestCloseWaitsForSpliceAccounting(t *testing.T) {
 	d := new(DefaultDispatcher)
-	if err := d.Init(nil, nil, nil, nil, nil, nil); err != nil {
-		t.Fatal(err)
-	}
+	d.Init(nil, nil, nil, nil, nil)
 	defer d.Close()
 	ln, err := stdnet.ListenTCP("tcp4", &stdnet.TCPAddr{IP: stdnet.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -43,8 +42,17 @@ func TestCloseWaitsForSpliceAccounting(t *testing.T) {
 	client.SetDeadline(deadline)
 	peer.SetDeadline(deadline)
 	src.SetDeadline(deadline)
-	w := &SizeStatWriter{Counter: &testCounter{}, dispatcher: d}
-	go w.Splice(dst, src)
+	counter := &testCounter{}
+	w := &buf.SizeStatWriter{Counter: counter, Splices: d.splices}
+	finish, err := w.Splices.Begin(dst, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		defer finish()
+		n, _ := dst.ReadFrom(src)
+		w.Counter.Add(n)
+	}()
 	if _, err := peer.Write([]byte("data")); err != nil {
 		t.Fatal(err)
 	}
@@ -58,10 +66,10 @@ func TestCloseWaitsForSpliceAccounting(t *testing.T) {
 	if time.Now().After(deadline) {
 		t.Fatal("splice needed the socket deadline to exit")
 	}
-	if got := w.Counter.Value(); got != 4 {
+	if got := counter.Value(); got != 4 {
 		t.Fatalf("downlink at close = %d, want 4", got)
 	}
-	if _, err := w.Splice(dst, src); err != context.Canceled {
+	if _, err := w.Splices.Begin(dst, src); err != context.Canceled {
 		t.Fatalf("splice after close = %v, want cancellation", err)
 	}
 }

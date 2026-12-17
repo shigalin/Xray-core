@@ -6,6 +6,10 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/xtls/xray-core/app/policy"
+	proxyman "github.com/xtls/xray-core/app/proxyman/inbound"
+	"github.com/xtls/xray-core/app/routing"
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	c "github.com/xtls/xray-core/common/ctx"
@@ -14,25 +18,21 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/features/stats"
-	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/core/runtime"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
 // Handler is managing object that tie together tun interface, ip stack and dispatch connections to the routing
 type Handler struct {
-	// ctx is detached from the instance's; cancel ends it, and with it every dispatch started from it,
-	// when the handler closes, since nothing else would
-	ctx             context.Context
-	cancel          context.CancelFunc
-	config          *Config
-	stack           Stack
-	tun             Tun
-	policyManager   policy.Manager
+	// Each TUN dispatch inherits the handler lifetime under the instance root.
+	ctx    context.Context
+	cancel context.CancelFunc
+	config *Config
+	stack  Stack
+	tun    Tun
+
+	policyManager   *policy.Instance
 	dispatcher      routing.Dispatcher
 	tag             string
 	sniffingRequest session.SniffingRequest
@@ -89,41 +89,10 @@ var _ ConnectionHandler = (*Handler)(nil)
 // Handler implements common.Runnable
 var _ common.Runnable = (*Handler)(nil)
 
-// Init the Handler instance with necessary parameters
-func (t *Handler) Init(ctx context.Context, pm policy.Manager, dispatcher routing.Dispatcher) error {
-	// Retrieve tag and sniffing config from context (set by AlwaysOnInboundHandler)
-	if inbound := session.InboundFromContext(ctx); inbound != nil {
-		t.tag = inbound.Tag
-	}
-	if content := session.ContentFromContext(ctx); content != nil {
-		t.sniffingRequest = content.SniffingRequest
-	}
-
-	t.ctx, t.cancel = context.WithCancel(core.ToBackgroundDetachedContext(ctx))
-	t.policyManager = pm
-	t.dispatcher = dispatcher
-
-	if len(t.tag) > 0 && pm.ForSystem().Stats.InboundUplink {
-		statsManager := core.MustFromContext(ctx).GetFeature(stats.ManagerType()).(stats.Manager)
-		name := "inbound>>>" + t.tag + ">>>traffic>>>uplink"
-		c, _ := statsManager.GetOrRegisterCounter(name)
-		if c != nil {
-			t.uplinkCounter = c
-		}
-	}
-	if len(t.tag) > 0 && pm.ForSystem().Stats.InboundDownlink {
-		statsManager := core.MustFromContext(ctx).GetFeature(stats.ManagerType()).(stats.Manager)
-		name := "inbound>>>" + t.tag + ">>>traffic>>>downlink"
-		c, _ := statsManager.GetOrRegisterCounter(name)
-		if c != nil {
-			t.downlinkCounter = c
-		}
-	}
-
-	return nil
-}
-
 func (t *Handler) Start() error {
+	if parent := proxyman.FromContext(t.ctx); parent != nil {
+		t.uplinkCounter, t.downlinkCounter = parent.UplinkCounter, parent.DownlinkCounter
+	}
 	tunName := t.config.Name
 	tunInterface, err := NewTun(t.config)
 	if err != nil {
@@ -257,7 +226,7 @@ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
 		writer = &tunUDPStatsWriter{writer: writer, counter: t.downlinkCounter}
 	}
 
-	link := &transport.Link{
+	link := &buf.Link{
 		Reader: reader,
 		Writer: writer,
 	}
@@ -289,12 +258,15 @@ func (t *Handler) Process(ctx context.Context, network net.Network, conn stat.Co
 	return nil
 }
 
-func init() {
-	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		t := &Handler{config: config.(*Config)}
-		err := core.RequireFeatures(ctx, func(pm policy.Manager, dispatcher routing.Dispatcher) error {
-			return t.Init(ctx, pm, dispatcher)
-		})
-		return t, err
-	}))
+func New(ctx context.Context, config *Config) (*Handler, error) {
+	parent := proxyman.FromContext(ctx)
+	instance := runtime.MustFromContext(ctx)
+	t := &Handler{config: config}
+	t.tag = parent.Tag
+	t.sniffingRequest = parent.SniffingRequest
+	t.ctx, t.cancel = context.WithCancel(ctx)
+	t.policyManager = instance.Policy
+	t.dispatcher = instance.Dispatcher
+
+	return t, nil
 }

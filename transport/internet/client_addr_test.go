@@ -115,7 +115,7 @@ func TestCloudflareClientAddr(t *testing.T) {
 		defer server.Close()
 
 		proxyConn := proxyproto.NewConn(server, proxyproto.WithPolicy(proxyproto.REQUIRE))
-		maskedConn, err := (&finalmaskcustom.TCPConfig{}).WrapConnServer(proxyConn)
+		maskedConn, err := (&finalmaskcustom.TCPConfig{}).WrapConnServer(t.Context(), proxyConn)
 		if err != nil {
 			t.Fatalf("WrapConnServer: %v", err)
 		}

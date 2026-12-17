@@ -41,6 +41,22 @@ func TestRegisterListenerController(t *testing.T) {
 	}
 }
 
+func TestLegacyTCPTransportSettings(t *testing.T) {
+	settings := serial.ToTypedMessage(&raw.Config{AcceptProxyProtocol: true})
+	const legacy = "xray.transport.internet.tcp.Config"
+	settings.Type = legacy
+	stream, err := internet.ToMemoryStreamConfig(&internet.StreamConfig{
+		ProtocolName:      "tcp",
+		TransportSettings: []*internet.TransportConfig{{ProtocolName: "tcp", Settings: settings}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stream.ProtocolName != "raw" || !stream.ProtocolSettings.(*raw.Config).AcceptProxyProtocol || settings.Type != legacy {
+		t.Fatal("legacy TCP settings were lost or mutated")
+	}
+}
+
 func TestListenProxyProtocolTrustedIPs(t *testing.T) {
 	dialAndSend := func(addr string, payload string) <-chan error {
 		errCh := make(chan error, 1)

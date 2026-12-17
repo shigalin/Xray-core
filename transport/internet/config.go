@@ -44,6 +44,11 @@ func CreateTransportConfig(name string) (interface{}, error) {
 }
 
 func (c *TransportConfig) GetTypedSettings() (interface{}, error) {
+	// Pre-rename protobufs carry the old message name even after the protocol
+	// alias is resolved. The wire fields are unchanged.
+	if c.GetUnifiedProtocolName() == "raw" && c.Settings.GetType() == "xray.transport.internet.tcp.Config" {
+		return (&serial.TypedMessage{Type: "xray.transport.internet.raw.Config", Value: c.Settings.Value}).GetInstance()
+	}
 	return c.Settings.GetInstance()
 }
 

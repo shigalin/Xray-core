@@ -1,56 +1,126 @@
 package tls
 
 import (
-	"io"
+	"crypto/ecdh"
+	"crypto/hpke"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/binary"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"slices"
-	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
-	"github.com/xtls/xray-core/common"
+	"github.com/miekg/dns"
+	"golang.org/x/crypto/cryptobyte"
 )
 
-func TestECHDial(t *testing.T) {
-	config := &Config{
-		ServerName:    "cloudflare.com",
-		EchConfigList: "encryptedsni.com+udp://1.1.1.1",
+// Build a single ECHConfig using the same suite as the tls ech command.
+func testECHKey(t *testing.T) tls.EncryptedClientHelloKey {
+	t.Helper()
+	key, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
 	}
-	// test concurrent Dial(to test cache problem)
-	wg := sync.WaitGroup{}
+	var b cryptobyte.Builder
+	b.AddUint16(0xfe0d)
+	b.AddUint16LengthPrefixed(func(c *cryptobyte.Builder) {
+		c.AddUint8(1) // config_id
+		c.AddUint16(hpke.DHKEM(ecdh.X25519()).ID())
+		c.AddUint16LengthPrefixed(func(p *cryptobyte.Builder) { p.AddBytes(key.PublicKey().Bytes()) })
+		c.AddUint16LengthPrefixed(func(s *cryptobyte.Builder) {
+			s.AddUint16(hpke.HKDFSHA256().ID())
+			s.AddUint16(hpke.AES128GCM().ID())
+		})
+		c.AddUint8(0) // maximum_name_length
+		c.AddUint8LengthPrefixed(func(n *cryptobyte.Builder) { n.AddBytes([]byte("public.example.org")) })
+		c.AddUint16(0) // extensions
+	})
+	return tls.EncryptedClientHelloKey{Config: b.BytesOrPanic(), PrivateKey: key.Bytes()}
+}
+
+func TestECHDial(t *testing.T) {
+	const domain = "example.com" // covered by the httptest certificate
+	const configDomain = "config.example.org"
+	key := testECHKey(t)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !r.TLS.ECHAccepted || r.TLS.ServerName != domain {
+			t.Error("server did not receive the encrypted inner server name")
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	server.TLS = &tls.Config{EncryptedClientHelloKeys: []tls.EncryptedClientHelloKey{key}}
+	server.StartTLS()
+	defer server.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	list := append(binary.BigEndian.AppendUint16(nil, uint16(len(key.Config))), key.Config...)
+	var queries atomic.Int32
+	resolver := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
+		queries.Add(1)
+		resp := new(dns.Msg).SetReply(req)
+		if len(req.Question) == 1 && req.Question[0].Qtype == dns.TypeHTTPS && req.Question[0].Name == dns.Fqdn(configDomain) {
+			resp.Answer = []dns.RR{&dns.HTTPS{SVCB: dns.SVCB{
+				Hdr:      dns.RR_Header{Name: req.Question[0].Name, Rrtype: dns.TypeHTTPS, Class: dns.ClassINET, Ttl: 60},
+				Priority: 1,
+				Target:   ".",
+				Value:    []dns.SVCBKeyValue{&dns.SVCBECHConfig{ECH: list}},
+			}}}
+		}
+		if err := w.WriteMsg(resp); err != nil {
+			t.Error(err)
+		}
+	})}
+	go func() {
+		if err := resolver.ActivateAndServe(); err != nil {
+			t.Error(err)
+		}
+	}()
+	defer resolver.Shutdown()
+
+	addr := "udp://" + pc.LocalAddr().String()
+	cacheKey := ECHCacheKey(addr, configDomain, nil)
+	defer GlobalECHConfigCache.Delete(cacheKey)
+	config := &Config{ServerName: domain, EchConfigList: configDomain + "+" + addr, NextProtocol: []string{"http/1.1"}}
+	var wg sync.WaitGroup
 	for range 10 {
 		wg.Go(func() {
-			TLSConfig := config.GetTLSConfig()
-			TLSConfig.NextProtos = []string{"http/1.1"}
-			client := &http.Client{
-				Transport: &http.Transport{
-					TLSClientConfig: TLSConfig,
-				},
+			cfg := config.GetTLSConfig()
+			cfg.RootCAs = roots
+			tr := &http.Transport{TLSClientConfig: cfg, DisableKeepAlives: true}
+			client := &http.Client{Transport: tr, Timeout: 5 * time.Second}
+			resp, err := client.Get(server.URL)
+			if err != nil {
+				t.Error(err)
+				return
 			}
-			resp, err := client.Get("https://cloudflare.com/cdn-cgi/trace")
-			common.Must(err)
 			defer resp.Body.Close()
-			body, err := io.ReadAll(resp.Body)
-			common.Must(err)
-			if !strings.Contains(string(body), "sni=encrypted") {
-				t.Error("ECH Dial success but SNI is not encrypted")
+			if !resp.TLS.ECHAccepted {
+				t.Error("client did not negotiate ECH")
 			}
 		})
 	}
 	wg.Wait()
-	// check cache
-	echConfigCache, ok := GlobalECHConfigCache.Load(ECHCacheKey("udp://1.1.1.1", "encryptedsni.com", nil))
-	if !ok {
-		t.Error("ECH config cache not found")
+	if got := queries.Load(); got != 1 {
+		t.Errorf("got %d DNS queries for concurrent dials, want 1", got)
 	}
-	ok = echConfigCache.UpdateLock.TryLock()
-	if !ok {
-		t.Error("ECH config cache dead lock detected")
+	cache, ok := GlobalECHConfigCache.Load(cacheKey)
+	if !ok || !cache.UpdateLock.TryLock() {
+		t.Fatal("ECH cache missing or still locked")
 	}
-	echConfigCache.UpdateLock.Unlock()
-	configRecord := echConfigCache.configRecord.Load()
-	if configRecord == nil {
-		t.Error("ECH config record not found in cache")
+	defer cache.UpdateLock.Unlock()
+	if record := cache.configRecord.Load(); record == nil || !slices.Equal(record.config, list) {
+		t.Error("cached ECH config differs from the DNS answer")
 	}
 }
 

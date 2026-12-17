@@ -60,6 +60,7 @@ func FromContext(ctx context.Context) *Handler {
 type Handler struct {
 	Ctx             context.Context
 	closeOnce       func() error
+	initCounters    func()
 	tag             string
 	senderSettings  *proxyman.SenderConfig
 	StreamSettings  *internet.MemoryStreamConfig
@@ -75,12 +76,7 @@ type CreateProxy func(context.Context, *serial.TypedMessage) (proxy.Outbound, pr
 
 // NewHandler creates a new Handler based on the given configuration.
 func NewHandler(ctx context.Context, config *configpb.OutboundHandlerConfig, pm *policy.Instance, sm *stats.Instance, create CreateProxy) (outbound.Handler, error) {
-	uplinkCounter, downlinkCounter := getStatCounter(pm, sm, config.Tag)
-	h := &Handler{
-		tag:             config.Tag,
-		UplinkCounter:   uplinkCounter,
-		DownlinkCounter: downlinkCounter,
-	}
+	h := &Handler{tag: config.Tag}
 
 	var streamSettings *internet.StreamConfig
 	if config.SenderSettings != nil {
@@ -115,12 +111,16 @@ func NewHandler(ctx context.Context, config *configpb.OutboundHandlerConfig, pm 
 		return nil, err
 	}
 	h.Transport = transportDialer
+	// VLESS Reverse may start dialing during construction. Register on the first
+	// wrapped connection or successful construction, whichever comes first.
+	h.initCounters = sync.OnceFunc(func() { h.UplinkCounter, h.DownlinkCounter = getStatCounter(pm, sm, h.tag) })
 	proxyHandler, proxyConfig, err := create(h.Ctx, config.ProxySettings)
 	if err != nil {
 		cancel()
 		_ = common.Close(transportDialer)
 		return nil, err
 	}
+	h.initCounters()
 	h.Proxy = proxyHandler
 	h.proxyConfig = proxyConfig
 	h.closeOnce = sync.OnceValue(func() error {
@@ -263,6 +263,9 @@ func (h *Handler) SetOutboundGateway(ctx context.Context, ob *session.Outbound) 
 }
 
 func (h *Handler) WrapStatConn(conn stat.Connection) stat.Connection {
+	if h.initCounters != nil {
+		h.initCounters()
+	}
 	if h.UplinkCounter != nil || h.DownlinkCounter != nil {
 		return &stat.CounterConnection{
 			Connection:   conn,

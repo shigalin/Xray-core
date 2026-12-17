@@ -69,15 +69,29 @@ func TestOutboundWithStatCounter(t *testing.T) {
 		},
 	}
 
-	config.Outbound = []*core.OutboundHandlerConfig{{
-		Tag:           "tag",
-		ProxySettings: serial.ToTypedMessage(&freedom.Config{Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}}}),
-	}}
 	v, err := core.New(config)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = v.Close() })
+	if err := v.Start(); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &core.OutboundHandlerConfig{Tag: "tag"}
+	if err := core.AddOutboundHandler(v, cfg); err == nil {
+		t.Fatal("expected missing proxy settings to fail")
+	}
+	const prefix = "outbound>>>tag>>>traffic>>>"
+	if v.Stats.GetCounter(prefix+"uplink") != nil || v.Stats.GetCounter(prefix+"downlink") != nil {
+		t.Fatal("failed outbound registered statistics")
+	}
+	cfg.ProxySettings = serial.ToTypedMessage(&freedom.Config{Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}}})
+	if err := core.AddOutboundHandler(v, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if v.Stats.GetCounter(prefix+"uplink") == nil || v.Stats.GetCounter(prefix+"downlink") == nil {
+		t.Fatal("successful retry did not register statistics")
+	}
 	h := v.Outbound.GetHandler("tag").(*Handler)
 	conn := h.WrapStatConn(nil)
 	_, ok := conn.(*stat.CounterConnection)

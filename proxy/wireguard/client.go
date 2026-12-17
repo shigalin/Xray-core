@@ -47,8 +47,6 @@ func NewClient(ctx context.Context, conf *DeviceConfig) (*Handler, error) {
 	if streamSettings == nil {
 		return nil, errors.New("missing WireGuard transport settings")
 	}
-	uplinkCounter := parent.UplinkCounter
-	downlinkCounter := parent.DownlinkCounter
 
 	if len(conf.Peers) == 0 {
 		return nil, errors.New("empty peers")
@@ -132,6 +130,7 @@ func NewClient(ctx context.Context, conf *DeviceConfig) (*Handler, error) {
 			return nil, errors.New("failed to dial to dest").Base(err)
 		}
 		pktConn, _ := internet.PacketConnFromConn(rawConn)
+		uplinkCounter, downlinkCounter := parent.UplinkCounter, parent.DownlinkCounter
 		if uplinkCounter != nil || downlinkCounter != nil {
 			pktConn = &PacketCounterConnection{
 				PacketConn:   pktConn,

@@ -49,15 +49,19 @@ func New(ctx context.Context, config *Config) (*Handler, error) {
 		return nil, errors.New("failed to get server spec").Base(err)
 	}
 
+	muxConfig, err := config.Multiplex.NormalizeConfig()
+	if err != nil {
+		return nil, err
+	}
 	handler := &Handler{
 		parent:        parent,
 		server:        server,
 		policyManager: instance.Policy,
 	}
-	if config.Multiplex != nil {
+	if muxConfig != nil {
 		poolCtx, stop := context.WithCancel(ctx)
 		handler.stopMultiplex = stop
-		handler.multiplex = multiplex.NewClient(poolCtx, config.Multiplex, "", func(ctx context.Context) (context.Context, *buf.Link, error) {
+		handler.multiplex = multiplex.NewClient(poolCtx, muxConfig, "", func(ctx context.Context) (context.Context, *buf.Link, error) {
 			return handler.process(ctx, nil, protocol.RequestCommandMux)
 		})
 	}

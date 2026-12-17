@@ -240,6 +240,8 @@ func TestMultiplexConfig_Build(t *testing.T) {
 		{name: "XUDP only", fields: `{"xudpMaxInnerConns":8}`, want: &vless.Multiplex{XudpMaxInnerConns: 8, MaxReuseTimes: 1024, XudpMaxReuseTimes: 1024, XudpProxyUDP443: "reject"}},
 		{name: "negative maxInnerConns", fields: `{"maxInnerConns":-1,"xudpMaxInnerConns":8}`, bad: true},
 		{name: "negative XUDP maxInnerConns", fields: `{"maxInnerConns":4,"xudpMaxInnerConns":-1}`, bad: true},
+		{name: "negative old concurrency", fields: `{"concurrency":-1}`, bad: true},
+		{name: "negative old XUDP concurrency", fields: `{"xudpConcurrency":-1}`, bad: true},
 		{name: "separate reuse limits", fields: `{"maxInnerConns":4,"xudpMaxInnerConns":8,"maxReuseTimes":32,"xudpMaxReuseTimes":64}`, want: &vless.Multiplex{MaxInnerConns: 4, XudpMaxInnerConns: 8, MaxReuseTimes: 32, XudpMaxReuseTimes: 64, XudpProxyUDP443: "reject"}},
 		{name: "negative XUDP reuse limit", fields: `{"xudpMaxInnerConns":8,"xudpMaxReuseTimes":-1}`, bad: true},
 		{name: "negative maxReuseTimes", fields: `{"maxInnerConns":4,"maxReuseTimes":-1}`, bad: true},
@@ -273,6 +275,18 @@ func TestOutboundMultiplexConfig(t *testing.T) {
 		{name: "legacy values are not decoded", legacy: `{"enabled":"ignored","concurrency":"ignored"}`},
 		{name: "empty native object", native: `{}`},
 		{name: "enabled flag alone does not create a pool", native: `{"enabled":true}`},
+		{
+			name: "previous pool names", native: `{"concurrency":4,"xudpConcurrency":8,"xudpProxyUDP443":"allow"}`,
+			want: &vless.Multiplex{MaxInnerConns: 4, XudpMaxInnerConns: 8, MaxReuseTimes: 1024, XudpMaxReuseTimes: 1024, XudpProxyUDP443: "allow"},
+		},
+		{
+			name: "explicit zero overrides old TCP limit", native: `{"maxInnerConns":0,"concurrency":4,"xudpConcurrency":8}`,
+			want: &vless.Multiplex{XudpMaxInnerConns: 8, MaxReuseTimes: 1024, XudpMaxReuseTimes: 1024, XudpProxyUDP443: "reject"},
+		},
+		{
+			name: "explicit zero overrides old XUDP limit", native: `{"concurrency":4,"xudpConcurrency":8,"xudpMaxInnerConns":0}`,
+			want: &vless.Multiplex{MaxInnerConns: 4, MaxReuseTimes: 1024, XudpMaxReuseTimes: 1024, XudpProxyUDP443: "reject"},
+		},
 		{
 			name: "positive maxInnerConns with old enabled flag", native: `{"maxInnerConns":4,"enabled":false}`,
 			want: &vless.Multiplex{MaxInnerConns: 4, MaxReuseTimes: 1024, XudpMaxReuseTimes: 1024, XudpProxyUDP443: "reject"},

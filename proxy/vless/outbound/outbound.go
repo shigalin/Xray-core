@@ -71,6 +71,18 @@ func New(ctx context.Context, config *Config) (*Handler, error) {
 	}
 
 	a := server.User.Account.(*vless.MemoryAccount)
+	muxConfig, err := config.Multiplex.NormalizeConfig()
+	if err != nil {
+		return nil, err
+	}
+	network := ""
+	if streamSettings != nil {
+		network = streamSettings.ProtocolName
+	}
+	// XDrive opens a TCP pool even for an explicitly empty multiplex block.
+	if network == "xdrive" && muxConfig == nil {
+		muxConfig = config.Multiplex
+	}
 
 	handler := &Handler{
 		parent:        parent,
@@ -118,12 +130,8 @@ func New(ctx context.Context, config *Config) (*Handler, error) {
 			})
 	}
 
-	if config.Multiplex != nil {
-		network := ""
-		if streamSettings != nil {
-			network = streamSettings.ProtocolName
-		}
-		handler.multiplex = multiplex.NewClient(handler.ctx, config.Multiplex, network,
+	if muxConfig != nil {
+		handler.multiplex = multiplex.NewClient(handler.ctx, muxConfig, network,
 			func(ctx context.Context) (context.Context, *buf.Link, error) {
 				return handler.process(ctx, nil, protocol.RequestCommandMux)
 			})

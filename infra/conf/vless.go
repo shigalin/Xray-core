@@ -1,6 +1,7 @@
 package conf
 
 import (
+	"cmp"
 	"encoding/base64"
 	"encoding/json"
 	"path/filepath"
@@ -203,18 +204,37 @@ type MultiplexConfig struct {
 	XudpMaxReuseTimes int32  `json:"xudpMaxReuseTimes"`
 }
 
+// Accept the previous pool names only when their replacements are absent.
+// An explicit zero disables that pool, regardless of the order of JSON keys.
+func (c *MultiplexConfig) UnmarshalJSON(data []byte) error {
+	type fields MultiplexConfig
+	wire := struct {
+		*fields
+		MaxInnerConns     *int16 `json:"maxInnerConns"`
+		XudpMaxInnerConns *int16 `json:"xudpMaxInnerConns"`
+		Concurrency       *int16 `json:"concurrency"`
+		XudpConcurrency   *int16 `json:"xudpConcurrency"`
+	}{fields: (*fields)(c)}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	if n := cmp.Or(wire.MaxInnerConns, wire.Concurrency); n != nil {
+		c.MaxInnerConns = *n
+	}
+	if n := cmp.Or(wire.XudpMaxInnerConns, wire.XudpConcurrency); n != nil {
+		c.XudpMaxInnerConns = *n
+	}
+	return nil
+}
+
 func (c *MultiplexConfig) Build() (*vless.Multiplex, error) {
 	if c == nil {
 		return nil, nil
 	}
-	udp443 := c.XudpProxyUDP443
-	if udp443 == "" {
-		udp443 = "reject"
-	}
 	return (&vless.Multiplex{
 		MaxInnerConns:     int32(c.MaxInnerConns),
 		XudpMaxInnerConns: int32(c.XudpMaxInnerConns),
-		XudpProxyUDP443:   udp443,
+		XudpProxyUDP443:   c.XudpProxyUDP443,
 		MaxReuseTimes:     c.MaxReuseTimes,
 		XudpMaxReuseTimes: c.XudpMaxReuseTimes,
 	}).NormalizeConfig()

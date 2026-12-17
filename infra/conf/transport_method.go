@@ -15,7 +15,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/platform/filesystem"
 	"github.com/xtls/xray-core/common/serial"
@@ -548,7 +547,15 @@ type KCPConfig struct {
 
 // Build implements Buildable.
 func (c *KCPConfig) Build() (proto.Message, error) {
-	config := common.Must2(internet.CreateTransportConfig(kcp.ProtocolName)).(*kcp.Config)
+	newConfig := internet.Transports[kcp.ProtocolName].NewConfig
+	if newConfig == nil {
+		// Standalone configuration loaders need not import core.
+		newConfig = kcp.NewConfig
+	}
+	config, ok := newConfig().(*kcp.Config)
+	if !ok || config == nil {
+		return nil, errors.New("invalid mKCP config creator")
+	}
 
 	if c.Mtu != nil {
 		config.Mtu = *c.Mtu

@@ -8,6 +8,16 @@ import (
 	"github.com/xtls/xray-core/infra/conf/serial"
 )
 
+// Standalone configuration tools do not import core to register transports.
+func TestLoadKCPWithoutCore(t *testing.T) {
+	_, err := serial.LoadJSONConfig(strings.NewReader(`{
+		"inbounds":[{"protocol":"socks","port":10080,"streamSettings":{"network":"kcp","kcpSettings":{}}}]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestLoaderError(t *testing.T) {
 	testCases := []struct {
 		Input  string

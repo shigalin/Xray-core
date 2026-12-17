@@ -16,15 +16,21 @@ func (*rebindingDispatcher) RebindSession(context.Context, *buf.Link) error {
 	return nil
 }
 
+type wrappedDispatcher struct{ routing.Dispatcher }
+
+func (d wrappedDispatcher) SessionRebinder() routing.SessionRebinder {
+	return routing.GetSessionRebinder(d.Dispatcher)
+}
+
 func TestInboundDispatcherPreservesOptionalRebind(t *testing.T) {
-	var d routing.Dispatcher = &struct{ routing.Dispatcher }{}
-	if rebinder := routing.GetSessionRebinder(d); rebinder != nil {
+	if rebinder := routing.GetSessionRebinder(wrappedDispatcher{}); rebinder != nil {
 		t.Fatal("dispatcher without session admission must not advertise it")
 	}
 	sessionDispatcher := &rebindingDispatcher{}
-	d = sessionDispatcher
-	if rebinder := routing.GetSessionRebinder(d); rebinder != sessionDispatcher {
-		t.Fatal("inbound dispatcher hid session admission")
+	for _, d := range []routing.Dispatcher{sessionDispatcher, wrappedDispatcher{sessionDispatcher}} {
+		if rebinder := routing.GetSessionRebinder(d); rebinder != sessionDispatcher {
+			t.Fatalf("%T hid session admission", d)
+		}
 	}
 }
 

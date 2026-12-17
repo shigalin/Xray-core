@@ -25,8 +25,11 @@ type SessionRebinder interface {
 	RebindSession(ctx context.Context, link *buf.Link) error
 }
 
-// GetSessionRebinder returns the optional admission hook of the injected dispatcher.
+// GetSessionRebinder preserves optional admission through dispatcher wrappers.
 func GetSessionRebinder(dispatcher Dispatcher) SessionRebinder {
+	if provider, ok := dispatcher.(interface{ SessionRebinder() SessionRebinder }); ok {
+		return provider.SessionRebinder()
+	}
 	rebinder, _ := dispatcher.(SessionRebinder)
 	return rebinder
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	stdnet "net"
+	"runtime"
 	"testing"
 	"time"
 
@@ -13,13 +14,26 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/pipe"
+	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/common/signal"
+	"github.com/xtls/xray-core/proxy"
 )
 
-func TestCloseWaitsForSpliceAccounting(t *testing.T) {
-	d := new(DefaultDispatcher)
-	d.Init(nil, nil, nil, nil, nil)
-	defer d.Close()
+type spliceOutbound struct {
+	outbound.Manager
+	outbound.Handler
+	writer buf.Writer
+}
+
+func (o *spliceOutbound) GetDefaultHandler() outbound.Handler { return o }
+func (o *spliceOutbound) Tag() string                         { return "splice" }
+func (o *spliceOutbound) Dispatch(_ context.Context, link *buf.Link) {
+	o.writer = link.Writer
+}
+
+func spliceTCPPair(t *testing.T, deadline time.Time) (*stdnet.TCPConn, *stdnet.TCPConn) {
+	t.Helper()
 	ln, err := stdnet.ListenTCP("tcp4", &stdnet.TCPAddr{IP: stdnet.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
@@ -29,47 +43,89 @@ func TestCloseWaitsForSpliceAccounting(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer client.Close()
+	t.Cleanup(func() { client.Close() })
+	ln.SetDeadline(deadline)
 	dst, err := ln.AcceptTCP()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer dst.Close()
-	src, peer := stdnet.Pipe()
-	defer src.Close()
-	defer peer.Close()
-	deadline := time.Now().Add(3 * time.Second)
+	t.Cleanup(func() { dst.Close() })
 	client.SetDeadline(deadline)
-	peer.SetDeadline(deadline)
-	src.SetDeadline(deadline)
-	counter := &testCounter{}
-	w := &buf.SizeStatWriter{Counter: counter, Splices: d.splices}
-	finish, err := w.Splices.Begin(dst, src)
-	if err != nil {
+	dst.SetDeadline(deadline)
+	return client, dst
+}
+
+func TestCloseWaitsForSpliceAccounting(t *testing.T) {
+	pm, sm := downlinkManagers(t)
+	out := new(spliceOutbound)
+	d := new(DefaultDispatcher)
+	d.Init(out, nil, pm, sm, nil)
+	defer d.Close()
+	ctx := session.ContextWithInbound(t.Context(), &session.Inbound{
+		Name: "vless", CanSpliceCopy: 1, User: &protocol.MemoryUser{Email: "user@example.com"},
+	})
+	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{CanSpliceCopy: 1}})
+	link := &buf.Link{Reader: stubReader{}, Writer: &stubWriter{}}
+	if err := d.DispatchLink(ctx, net.TCPDestination(net.LocalHostIP, 443), link); err != nil {
 		t.Fatal(err)
 	}
-	go func() {
-		defer finish()
-		n, _ := dst.ReadFrom(src)
-		w.Counter.Add(n)
-	}()
-	if _, err := peer.Write([]byte("data")); err != nil {
+	w, ok := out.writer.(*buf.SizeStatWriter)
+	if !ok || w.Splices == nil {
+		t.Fatalf("DispatchLink did not attach splice tracking to %T", out.writer)
+	}
+	counter := sm.GetCounter("user>>>user@example.com>>>traffic>>>downlink")
+	if counter == nil {
+		t.Fatal("missing user downlink counter")
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	client, dst := spliceTCPPair(t, deadline)
+	peer, src := spliceTCPPair(t, deadline)
+	const chunk = 1 << 20
+	const total = chunk + 37
+	splice := runtime.GOOS == "linux" || runtime.GOOS == "android"
+	if splice {
+		go func() {
+			timer := signal.CancelAfterInactivity(ctx, func() {}, time.Minute)
+			defer timer.SetTimeout(0)
+			proxy.CopyRawConnIfExist(ctx, src, dst, w, timer, nil)
+		}()
+	} else {
+		// Other platforms use buffered copies. Exercise the shutdown barrier directly.
+		finish, err := w.Splices.Begin(dst, src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			defer finish()
+			n, _ := dst.ReadFrom(src)
+			w.Counter.Add(n)
+		}()
+	}
+	go peer.Write(make([]byte, total))
+	if _, err := io.CopyN(io.Discard, client, total); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := io.ReadFull(client, make([]byte, 4)); err != nil {
-		t.Fatal(err)
+	// Receiving the tail proves the first chunk has already been accounted for.
+	if got := counter.Value(); splice && got != chunk {
+		t.Fatalf("downlink before close = %d, want %d", got, chunk)
 	}
-	// Keep the source open. Close must wake ReadFrom and wait for its count.
+	// Leave the source open. Close must interrupt the copy and count the tail.
 	if err := d.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if time.Now().After(deadline) {
 		t.Fatal("splice needed the socket deadline to exit")
 	}
-	if got := counter.Value(); got != 4 {
-		t.Fatalf("downlink at close = %d, want 4", got)
+	if got := counter.Value(); got != total {
+		t.Fatalf("downlink at close = %d, want %d", got, total)
 	}
-	if _, err := w.Splices.Begin(dst, src); err != context.Canceled {
+	finish, err := w.Splices.Begin(dst, src)
+	if finish != nil {
+		// An unexpected success must not leave the deferred Close waiting on us.
+		finish()
+	}
+	if err != context.Canceled {
 		t.Fatalf("splice after close = %v, want cancellation", err)
 	}
 }

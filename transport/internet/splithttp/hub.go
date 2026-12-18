@@ -446,10 +446,11 @@ type Listener struct {
 	sync.Mutex
 	ctx        context.Context
 	server     http.Server
-	h3server   *http3.Server
-	listener   net.Listener
-	h3listener http3.QUICListener
-	config     *Config
+	h3server    *http3.Server
+	listener    net.Listener
+	h3listener  http3.QUICListener
+	h3CloseOnce func() error
+	config      *Config
 	addConn    internet.ConnHandler
 	isH3       bool
 }
@@ -526,12 +527,14 @@ func ListenXH(ctx context.Context, address net.Address, port net.Port, streamSet
 		l.h3server = &http3.Server{
 			Handler: handler,
 		}
+		l.h3CloseOnce = sync.OnceValue(func() error {
+			return errors.Combine(l.h3server.Close(), l.h3listener.Close(), tr.Close(), pktConn.Close())
+		})
 		go func() {
 			if err := l.h3server.ServeListener(l.h3listener); err != nil {
 				errors.LogErrorInner(ctx, err, "failed to serve HTTP/3 for XHTTP/3")
 			}
-			_ = tr.Close()
-			_ = pktConn.Close()
+			_ = l.h3CloseOnce()
 		}()
 	} else {
 		var addr net.Addr
@@ -610,6 +613,9 @@ func (ln *Listener) Addr() net.Addr {
 
 // Close implements net.Listener.Close().
 func (ln *Listener) Close() error {
+	if ln.h3CloseOnce != nil {
+		return ln.h3CloseOnce()
+	}
 	if ln.h3server != nil {
 		return ln.h3server.Close()
 	}

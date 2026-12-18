@@ -132,7 +132,11 @@ func (s *Server) handleUDPPayload(ctx context.Context, conn stat.Connection, dis
 	inbound := session.InboundFromContext(ctx)
 	var dest *net.Destination
 	var userCancel context.CancelFunc
+	var stopClose func() bool
 	defer func() {
+		if stopClose != nil {
+			stopClose()
+		}
 		if userCancel != nil {
 			userCancel()
 		}
@@ -143,8 +147,16 @@ func (s *Server) handleUDPPayload(ctx context.Context, conn stat.Connection, dis
 		if err != nil {
 			break
 		}
+		if ctx.Err() != nil {
+			buf.ReleaseMulti(mpayload)
+			break
+		}
 
 		for _, payload := range mpayload {
+			if ctx.Err() != nil {
+				payload.Release()
+				continue
+			}
 			var request *protocol.RequestHeader
 			var data *buf.Buffer
 			var err error
@@ -158,6 +170,7 @@ func (s *Server) handleUDPPayload(ctx context.Context, conn stat.Connection, dis
 				if err == nil {
 					inbound.User = request.User
 					ctx, userCancel = c.ContextWithParents(ctx, request.User.Account.(*MemoryAccount).Ctx)
+					stopClose = context.AfterFunc(ctx, func() { _ = conn.Close() })
 				}
 			}
 

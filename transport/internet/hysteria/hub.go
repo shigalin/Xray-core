@@ -39,8 +39,18 @@ type httpHandler struct {
 	addConn     internet.ConnHandler
 	conn        *quic.Conn
 
-	auth bool
-	user *protocol.MemoryUser
+	auth       bool
+	revoked    bool
+	user       *protocol.MemoryUser
+	stopRevoke func() bool
+}
+
+func userAccountRevoked(user *protocol.MemoryUser) bool {
+	if user == nil {
+		return false
+	}
+	ma, ok := user.Account.(*account.MemoryAccount)
+	return ok && ma.Ctx != nil && ma.Ctx.Err() != nil
 }
 
 func (h *httpHandler) AuthHTTP(w http.ResponseWriter, r *http.Request) bool {
@@ -48,7 +58,15 @@ func (h *httpHandler) AuthHTTP(w http.ResponseWriter, r *http.Request) bool {
 		h.Lock()
 		defer h.Unlock()
 
+		if h.revoked {
+			return false
+		}
 		if h.auth {
+			if userAccountRevoked(h.user) {
+				h.auth = false
+				h.revoked = true
+				return false
+			}
 			w.Header().Set(ResponseHeaderUDPEnabled, strconv.FormatBool(h.validator != nil))
 			w.Header().Set(CommonHeaderCCRX, strconv.FormatUint(h.quicParams.BrutalDown, 10))
 			w.Header().Set(CommonHeaderPadding, AuthResponsePadding.String())
@@ -68,9 +86,21 @@ func (h *httpHandler) AuthHTTP(w http.ResponseWriter, r *http.Request) bool {
 			ok = auth == h.config.Auth
 		}
 
-		if user != nil || ok {
+		if (user != nil && !userAccountRevoked(user)) || ok {
 			h.auth = true
 			h.user = user
+			if user != nil {
+				if ma, ok := user.Account.(*account.MemoryAccount); ok && ma.Ctx != nil {
+					conn := h.conn
+					h.stopRevoke = context.AfterFunc(ma.Ctx, func() {
+						h.Lock()
+						h.auth = false
+						h.revoked = true
+						h.Unlock()
+						_ = conn.CloseWithError(closeErrCodeOK, "")
+					})
+				}
+			}
 
 			conn := h.conn
 			quicParams := h.quicParams
@@ -128,9 +158,9 @@ func (h *httpHandler) StreamDispatcher(ft http3.FrameType, stream *quic.Stream, 
 		return false, nil
 	}
 	h.Lock()
-	auth, user := h.auth, h.user
+	auth, revoked, user := h.auth, h.revoked, h.user
 	h.Unlock()
-	if !auth {
+	if !auth || revoked || userAccountRevoked(user) {
 		return false, nil
 	}
 
@@ -182,6 +212,15 @@ func (l *Listener) handleClient(conn *quic.Conn) {
 		Handler:          handler,
 		StreamDispatcher: handler.StreamDispatcher,
 	}
+	defer func() {
+		handler.Lock()
+		stop := handler.stopRevoke
+		handler.stopRevoke = nil
+		handler.Unlock()
+		if stop != nil {
+			stop()
+		}
+	}()
 	err := h3s.ServeQUICConn(conn)
 	_ = conn.CloseWithError(closeErrCodeOK, "")
 	errors.LogDebug(clientCtx, conn.RemoteAddr(), " ServeQUICConn exited with ", err)

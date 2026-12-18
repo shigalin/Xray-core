@@ -55,6 +55,7 @@ func (c *ssUDPTestConn) Close() error {
 func (c *ssUDPTestConn) LocalAddr() net.Addr {
 	return &net.UDPAddr{IP: net.LocalHostIP.IP(), Port: 8388}
 }
+
 func (c *ssUDPTestConn) RemoteAddr() net.Addr {
 	return &net.UDPAddr{IP: net.LocalHostIP.IP(), Port: 54321}
 }

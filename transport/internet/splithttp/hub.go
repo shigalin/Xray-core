@@ -444,15 +444,15 @@ func (c *httpServerConn) Close() error {
 
 type Listener struct {
 	sync.Mutex
-	ctx        context.Context
-	server     http.Server
+	ctx         context.Context
+	server      http.Server
 	h3server    *http3.Server
 	listener    net.Listener
 	h3listener  http3.QUICListener
 	h3CloseOnce func() error
 	config      *Config
-	addConn    internet.ConnHandler
-	isH3       bool
+	addConn     internet.ConnHandler
+	isH3        bool
 }
 
 func ListenXH(ctx context.Context, address net.Address, port net.Port, streamSettings *internet.MemoryStreamConfig, addConn internet.ConnHandler) (internet.Listener, error) {

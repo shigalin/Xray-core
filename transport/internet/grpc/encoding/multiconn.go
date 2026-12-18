@@ -3,6 +3,7 @@ package encoding
 import (
 	"context"
 	"io"
+	"sync"
 
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
@@ -21,15 +22,16 @@ type MultiHunkConn interface {
 }
 
 type MultiHunkReaderWriter struct {
-	hc     MultiHunkConn
-	cancel context.CancelFunc
-	done   *done.Instance
+	hc      MultiHunkConn
+	cancel  context.CancelFunc
+	done    *done.Instance
+	writeMu sync.Mutex
 
 	buf [][]byte
 }
 
 func NewMultiHunkReadWriter(hc MultiHunkConn, cancel context.CancelFunc) *MultiHunkReaderWriter {
-	return &MultiHunkReaderWriter{hc, cancel, done.New(), nil}
+	return &MultiHunkReaderWriter{hc: hc, cancel: cancel, done: done.New()}
 }
 
 func NewMultiHunkConn(hc MultiHunkConn, cancel context.CancelFunc, trustedXForwardedFor []string) net.Conn {
@@ -37,9 +39,12 @@ func NewMultiHunkConn(hc MultiHunkConn, cancel context.CancelFunc, trustedXForwa
 }
 
 func NewMultiHunkConnWithSocketSettings(hc MultiHunkConn, cancel context.CancelFunc, socketSettings *internet.SocketConfig) net.Conn {
+	return NewMultiHunkConnFromReadWriter(NewMultiHunkReadWriter(hc, cancel), hc, socketSettings)
+}
+
+func NewMultiHunkConnFromReadWriter(wrc *MultiHunkReaderWriter, hc MultiHunkConn, socketSettings *internet.SocketConfig) net.Conn {
 	rAddr := remoteAddrFromContext(hc.Context(), socketSettings)
 	lAddr := localAddrFromContext(hc.Context())
-	wrc := NewMultiHunkReadWriter(hc, cancel)
 	return cnc.NewConnection(
 		cnc.ConnectionInputMulti(wrc),
 		cnc.ConnectionOutputMulti(wrc),
@@ -91,6 +96,8 @@ func (h *MultiHunkReaderWriter) ReadMultiBuffer() (buf.MultiBuffer, error) {
 
 func (h *MultiHunkReaderWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	defer buf.ReleaseMulti(mb)
+	h.writeMu.Lock()
+	defer h.writeMu.Unlock()
 	if h.done.Done() {
 		return io.ErrClosedPipe
 	}
@@ -110,7 +117,15 @@ func (h *MultiHunkReaderWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	return nil
 }
 
+// WaitWriteDone prevents new sends and waits for any in-flight Send to finish
+// before the gRPC stream handler returns.
+func (h *MultiHunkReaderWriter) WaitWriteDone() {
+	_ = h.done.Close()
+	finishSend(h.hc.Context(), &h.writeMu)
+}
+
 func (h *MultiHunkReaderWriter) Close() error {
+	err := h.done.Close()
 	if h.cancel != nil {
 		h.cancel()
 	}
@@ -118,5 +133,5 @@ func (h *MultiHunkReaderWriter) Close() error {
 		return sc.CloseSend()
 	}
 
-	return h.done.Close()
+	return err
 }

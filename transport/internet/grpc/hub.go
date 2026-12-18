@@ -31,16 +31,20 @@ type Listener struct {
 func (l Listener) Tun(server encoding.GRPCService_TunServer) error {
 	tunCtx, cancel := xctx.ContextWithParents(l.ctx, server.Context())
 	defer cancel()
-	l.handler(tunCtx, encoding.NewHunkConnWithSocketSettings(server, cancel, l.socketSettings))
+	wrc := encoding.NewHunkReadWriter(server, cancel)
+	l.handler(tunCtx, encoding.NewHunkConnFromReadWriter(wrc, server, l.socketSettings))
 	<-tunCtx.Done()
+	wrc.WaitWriteDone()
 	return nil
 }
 
 func (l Listener) TunMulti(server encoding.GRPCService_TunMultiServer) error {
 	tunCtx, cancel := xctx.ContextWithParents(l.ctx, server.Context())
 	defer cancel()
-	l.handler(tunCtx, encoding.NewMultiHunkConnWithSocketSettings(server, cancel, l.socketSettings))
+	wrc := encoding.NewMultiHunkReadWriter(server, cancel)
+	l.handler(tunCtx, encoding.NewMultiHunkConnFromReadWriter(wrc, server, l.socketSettings))
 	<-tunCtx.Done()
+	wrc.WaitWriteDone()
 	return nil
 }
 

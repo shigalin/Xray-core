@@ -3,6 +3,7 @@ package encoding
 import (
 	"context"
 	"io"
+	"sync"
 
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
@@ -10,6 +11,9 @@ import (
 	"github.com/xtls/xray-core/common/net/cnc"
 	"github.com/xtls/xray-core/common/signal/done"
 	"github.com/xtls/xray-core/transport/internet"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type HunkConn interface {
@@ -25,16 +29,17 @@ type StreamCloser interface {
 }
 
 type HunkReaderWriter struct {
-	hc     HunkConn
-	cancel context.CancelFunc
-	done   *done.Instance
+	hc      HunkConn
+	cancel  context.CancelFunc
+	done    *done.Instance
+	writeMu sync.Mutex
 
 	buf   []byte
 	index int
 }
 
 func NewHunkReadWriter(hc HunkConn, cancel context.CancelFunc) *HunkReaderWriter {
-	return &HunkReaderWriter{hc, cancel, done.New(), nil, 0}
+	return &HunkReaderWriter{hc: hc, cancel: cancel, done: done.New()}
 }
 
 func NewHunkConn(hc HunkConn, cancel context.CancelFunc, trustedXForwardedFor []string) net.Conn {
@@ -42,9 +47,12 @@ func NewHunkConn(hc HunkConn, cancel context.CancelFunc, trustedXForwardedFor []
 }
 
 func NewHunkConnWithSocketSettings(hc HunkConn, cancel context.CancelFunc, socketSettings *internet.SocketConfig) net.Conn {
+	return NewHunkConnFromReadWriter(NewHunkReadWriter(hc, cancel), hc, socketSettings)
+}
+
+func NewHunkConnFromReadWriter(wrc *HunkReaderWriter, hc HunkConn, socketSettings *internet.SocketConfig) net.Conn {
 	rAddr := remoteAddrFromContext(hc.Context(), socketSettings)
 	lAddr := localAddrFromContext(hc.Context())
-	wrc := NewHunkReadWriter(hc, cancel)
 	return cnc.NewConnection(
 		cnc.ConnectionInput(wrc),
 		cnc.ConnectionOutput(wrc),
@@ -111,6 +119,8 @@ func (h *HunkReaderWriter) ReadMultiBuffer() (buf.MultiBuffer, error) {
 }
 
 func (h *HunkReaderWriter) Write(buf []byte) (int, error) {
+	h.writeMu.Lock()
+	defer h.writeMu.Unlock()
 	if h.done.Done() {
 		return 0, io.ErrClosedPipe
 	}
@@ -122,7 +132,34 @@ func (h *HunkReaderWriter) Write(buf []byte) (int, error) {
 	return len(buf), nil
 }
 
+// WaitWriteDone prevents new sends and waits for any in-flight Send to finish
+// before the gRPC stream handler returns.
+func (h *HunkReaderWriter) WaitWriteDone() {
+	_ = h.done.Close()
+	finishSend(h.hc.Context(), &h.writeMu)
+}
+
+// grpc-go v1.86.0: Send may be waiting for write quota on the RPC
+// context, not our child tunnel context. On local close publish the
+// handler's normal final status before joining that send. The transport's
+// finishStream cancels just this RPC and ignores a repeated final status
+// (internal/transport/http2_server.go). Never close the shared socket.
+func finishSend(ctx context.Context, mu *sync.Mutex) {
+	if !mu.TryLock() {
+		if ctx.Err() == nil {
+			if stream, ok := grpc.ServerTransportStreamFromContext(ctx).(interface {
+				WriteStatus(*status.Status) error
+			}); ok {
+				_ = stream.WriteStatus(status.New(codes.OK, ""))
+			}
+		}
+		mu.Lock()
+	}
+	mu.Unlock()
+}
+
 func (h *HunkReaderWriter) Close() error {
+	err := h.done.Close()
 	if h.cancel != nil {
 		h.cancel()
 	}
@@ -130,5 +167,5 @@ func (h *HunkReaderWriter) Close() error {
 		return sc.CloseSend()
 	}
 
-	return h.done.Close()
+	return err
 }
